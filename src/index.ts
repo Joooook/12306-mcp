@@ -1466,11 +1466,7 @@ registerTool(
             searchUrl,
             searchParams
         );
-        if (
-            searchResponse == null ||
-            searchResponse.data.length == 0 ||
-            searchResponse.data == undefined
-        ) {
+        if (searchResponse?.data == null || searchResponse.data.length == 0) {
             return {
                 content: [
                     {
@@ -1514,9 +1510,16 @@ registerTool(
                 ],
             };
         }
-        const routeStationsInfo = parseRouteStationsInfo(
-            queryResponse.data.data
-        );
+        const routeStationsData = queryResponse.data.data;
+        if (routeStationsData == null) {
+            return {
+                content: [
+                    { type: 'text', text: '未查询到相关车次信息。' },
+                ],
+            };
+        }
+        const routeStationsInfo =
+            parseRouteStationsInfo(routeStationsData);
         if (routeStationsInfo.length == 0) {
             return {
                 content: [{ type: 'text', text: '未查询到相关车次信息。' }],
