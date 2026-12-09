@@ -1119,9 +1119,7 @@ registerTool('get-train-route-stations', '查询特定列车车次在指定区�
     });
     const searchUrl = `${SEARCH_API_BASE}/search/v1/train/search`;
     const searchResponse = await make12306Request(searchUrl, searchParams);
-    if (searchResponse == null ||
-        searchResponse.data.length == 0 ||
-        searchResponse.data == undefined) {
+    if (searchResponse?.data == null || searchResponse.data.length == 0) {
         return {
             content: [
                 {
@@ -1160,7 +1158,15 @@ registerTool('get-train-route-stations', '查询特定列车车次在指定区�
             ],
         };
     }
-    const routeStationsInfo = parseRouteStationsInfo(queryResponse.data.data);
+    const routeStationsData = queryResponse.data.data;
+    if (routeStationsData == null) {
+        return {
+            content: [
+                { type: 'text', text: '未查询到相关车次信息。' },
+            ],
+        };
+    }
+    const routeStationsInfo = parseRouteStationsInfo(routeStationsData);
     if (routeStationsInfo.length == 0) {
         return {
             content: [{ type: 'text', text: '未查询到相关车次信息。' }],
