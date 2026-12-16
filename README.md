@@ -55,10 +55,28 @@ npx -y 12306-mcp
 npx -y 12306-mcp --port [端口号]
 ~~~
 
+指定 `--host` 或 `--port` 可启动 HTTP 服务。端口依次取自 `--port`、环境变量 `PORT` 和默认值 `8080`。仅设置 `PORT` 时仍使用 stdio。
+
+`/mcp` 支持 2025 年的 MCP 协议版本和 `2026-07-28` 版本。旧版 SSE 客户端可连接 `/sse`，并向 `/message` 发送消息。三个路径均兼容末尾的 `/`。
+
+HTTP 服务默认只允许来自 `localhost`、`127.0.0.1` 和 `[::1]` 的 Host 与
+Origin，本地访问无需额外配置白名单。
+
+使用 `--host 0.0.0.0` 只表示监听所有网络接口，不会自动允许远程 Host。
+通过 `--allowed-host` 添加服务收到的 Host 主机名或 IP 地址。浏览器请求携带 Origin 时，通过 `--allowed-origin` 添加网页来源的主机名。两项都省略协议和端口。
+
+~~~bash
+npx -y 12306-mcp --host 0.0.0.0 --port 8080 \
+  --allowed-host 10.8.5.154 mcp.example.com \
+  --allowed-origin client.example.com
+~~~
+
+`--allowed-origin` 仅用于校验请求来源。浏览器跨域调用还需由反向代理处理 CORS 预检（`OPTIONS`），并为允许的来源设置跨域响应头。普通 MCP 客户端通常只需配置 `--allowed-host`。
+
 ### Runtime requirements
 
-The server requires Node.js 18 or newer. The `npm run debug` command uses
-MCP Inspector 2.0.0, which requires Node.js 22.19.0 or newer.
+The server requires Node.js 20 or newer. The `npm run debug` command runs
+MCP Inspector 2.0.0 through `npx`, which requires Node.js 22.19.0 or newer.
 
 ### MCP sever configuration
 
@@ -86,7 +104,7 @@ docker run --rm -it 12306-mcp npx 12306-mcp
 ### Docker-http
 ~~~bash
 docker build . -t 12306-mcp
-docker run -p [your_port]:8080 -d 12306-mcp npx 12306-mcp --port 8080
+docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0.0 --port 8080
 ~~~
 
 

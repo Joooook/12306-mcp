@@ -2,9 +2,19 @@
 
 // Data一般用于表示从服务器上请求到的数据，Info一般表示解析并筛选过的要传输给大模型的数据。变量使用驼峰命名，常量使用全大写下划线命名。
 import { program } from 'commander';
-import { startSseAndStreamableHttpMcpServer } from 'mcp-http-server';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'node:http';
+import { AddressInfo } from 'node:net';
+import { toNodeHandler } from '@modelcontextprotocol/node';
+import {
+    createMcpHandler,
+    localhostAllowedHostnames,
+    localhostAllowedOrigins,
+    McpServer,
+    validateHostHeader,
+    validateOriginHeader,
+} from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import axios from 'axios';
 import { z } from 'zod';
 import { format, parse } from 'date-fns';
@@ -811,16 +821,42 @@ function createServer(): McpServer {
     );
 }
 
-export const server = createServer();
-const toolRegistrations: Array<(target: McpServer) => void> = [];
+type ToolInputSchema = z.ZodRawShape;
+type ToolCallback<InputSchema extends ToolInputSchema> = (
+    args: z.infer<z.ZodObject<InputSchema>>
+) => ReturnType<Parameters<McpServer['registerTool']>[2]>;
 
-const registerTool = ((...args: unknown[]) => {
-    const registration = (target: McpServer) => {
-        Reflect.apply(target.tool, target, args);
-    };
+export const server = createServer();
+const serverRegistrations: Array<(target: McpServer) => void> = [];
+
+function registerServerFeature(registration: (target: McpServer) => void) {
     registration(server);
-    toolRegistrations.push(registration);
-}) as McpServer['tool'];
+    serverRegistrations.push(registration);
+}
+
+function createRegisteredServer(): McpServer {
+    const registeredServer = createServer();
+    serverRegistrations.forEach((register) => register(registeredServer));
+    return registeredServer;
+}
+
+function registerTool<InputSchema extends ToolInputSchema>(
+    name: string,
+    description: string,
+    inputSchema: InputSchema,
+    callback: ToolCallback<InputSchema>
+) {
+    registerServerFeature((target) => {
+        target.registerTool(
+            name,
+            {
+                description,
+                inputSchema: z.object(inputSchema),
+            },
+            callback
+        );
+    });
+}
 
 interface QueryResponse {
     [key: string]: any;
@@ -841,9 +877,20 @@ interface LeftTicketsQueryResponse extends QueryResponse {
     messages: string;
 }
 
-server.resource('stations', 'data://all-stations', async (uri) => ({
-    contents: [{ uri: uri.href, text: JSON.stringify(STATIONS) }],
-}));
+registerServerFeature((target) => {
+    target.registerResource(
+        'stations',
+        'data://all-stations',
+        {
+            title: 'Stations',
+            description: 'All 12306 station metadata.',
+            mimeType: 'application/json',
+        },
+        async (uri) => ({
+            contents: [{ uri: uri.href, text: JSON.stringify(STATIONS) }],
+        })
+    );
+});
 
 registerTool(
     'get-current-date',
@@ -1595,6 +1642,157 @@ async function getLCQueryPath(): Promise<string> {
     return match[1];
 }
 
+interface HttpServerOptions {
+    host?: string;
+    port?: string | number;
+    allowedHosts?: string[];
+    allowedOrigins?: string[];
+}
+
+const DEFAULT_HTTP_PORT = 8080;
+const MCP_HTTP_PATH = '/mcp';
+const SSE_PATH = '/sse';
+const SSE_MESSAGE_PATH = '/message';
+
+function sendTextResponse(
+    res: ServerResponse,
+    statusCode: number,
+    message: string
+) {
+    res.writeHead(statusCode, {
+        'content-type': 'text/plain; charset=utf-8',
+    });
+    res.end(message);
+}
+
+function validateHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    allowedHostnames: string[],
+    allowedOriginHostnames: string[]
+): boolean {
+    const hostValidation = validateHostHeader(
+        req.headers.host,
+        allowedHostnames
+    );
+    const originValidation = validateOriginHeader(
+        req.headers.origin,
+        allowedOriginHostnames
+    );
+    const message = !hostValidation.ok
+        ? hostValidation.message
+        : !originValidation.ok
+          ? originValidation.message
+          : undefined;
+    if (message === undefined) {
+        return true;
+    }
+    res.writeHead(403, { 'content-type': 'application/json' });
+    res.end(
+        JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32000, message },
+            id: null,
+        })
+    );
+    return false;
+}
+
+async function startMcpHttpServer({
+    host,
+    port,
+    allowedHosts,
+    allowedOrigins,
+}: HttpServerOptions): Promise<void> {
+    const configuredPort = port ?? (process.env.PORT?.trim() || DEFAULT_HTTP_PORT);
+    const listenPort = Number(configuredPort);
+    if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535) {
+        throw new Error(`Invalid port: ${configuredPort}`);
+    }
+
+    const streamableHandler = createMcpHandler(
+        async () => createRegisteredServer(),
+        {
+            onerror: (error) => console.error('MCP HTTP transport error:', error),
+        }
+    );
+    const handleStreamableHttp = toNodeHandler(streamableHandler, {
+        onerror: (error) => console.error('MCP HTTP adapter error:', error),
+    });
+    const sseTransports = new Map<string, SSEServerTransport>();
+    const allowedHostnames = Array.from(
+        new Set([...localhostAllowedHostnames(), ...(allowedHosts ?? [])])
+    );
+    const allowedOriginHostnames = Array.from(
+        new Set([...localhostAllowedOrigins(), ...(allowedOrigins ?? [])])
+    );
+
+    const httpServer = createHttpServer((req, res) => {
+        void (async () => {
+            if (
+                !validateHttpRequest(
+                    req,
+                    res,
+                    allowedHostnames,
+                    allowedOriginHostnames
+                )
+            ) {
+                return;
+            }
+            const url = new URL(req.url ?? '/', 'http://localhost');
+            const path = url.pathname.replace(/\/$/, '');
+            if (path === MCP_HTTP_PATH) {
+                await handleStreamableHttp(req, res);
+                return;
+            }
+            if (path === SSE_PATH && req.method === 'GET') {
+                const transport = new SSEServerTransport(SSE_MESSAGE_PATH, res);
+                sseTransports.set(transport.sessionId, transport);
+                transport.onclose = () => {
+                    sseTransports.delete(transport.sessionId);
+                };
+                transport.onerror = (error) =>
+                    console.error('MCP SSE transport error:', error);
+                await createRegisteredServer().connect(transport);
+                return;
+            }
+            if (path === SSE_MESSAGE_PATH && req.method === 'POST') {
+                const sessionId = url.searchParams.get('sessionId');
+                const transport =
+                    sessionId === null ? undefined : sseTransports.get(sessionId);
+                if (transport === undefined) {
+                    sendTextResponse(res, 404, 'SSE session not found.');
+                    return;
+                }
+                await transport.handlePostMessage(req, res);
+                return;
+            }
+            sendTextResponse(res, 404, 'Not found.');
+        })().catch((error) => {
+            console.error('MCP HTTP server error:', error);
+            if (!res.headersSent) {
+                sendTextResponse(res, 500, 'Internal server error.');
+            } else {
+                res.end();
+            }
+        });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+        httpServer.once('error', reject);
+        httpServer.listen(listenPort, host ?? 'localhost', () => {
+            httpServer.off('error', reject);
+            resolve();
+        });
+    });
+
+    const address = httpServer.address() as AddressInfo;
+    const publicHost = host ?? 'localhost';
+    const baseUrl = `http://${publicHost}:${address.port}`;
+    console.error(`12306 MCP Server running on HTTP ${baseUrl}${MCP_HTTP_PATH}`);
+    console.error(`12306 MCP Server running on SSE ${baseUrl}${SSE_PATH}`);
+}
+
 async function init() {}
 
 program
@@ -1605,26 +1803,27 @@ program
         '--host <host>',
         'host to bind server to. Default is localhost. Use 0.0.0.0 to bind to all interfaces.'
     )
-    .option('--port <port>', 'port to listen on for SSE and HTTP transport.')
+    .option('--port <port>', 'HTTP and SSE port. Defaults to PORT or 8080.')
+    .option(
+        '--allowed-host <hostname...>',
+        'additional allowed Host header hostname(s), without ports.'
+    )
+    .option(
+        '--allowed-origin <hostname...>',
+        'allowed Origin hostnames without schemes or ports. Configure CORS at the reverse proxy.'
+    )
     .action(async (options) => {
         try {
             await init();
             if (options.port || options.host) {
-                await startSseAndStreamableHttpMcpServer({
+                await startMcpHttpServer({
                     host: options.host,
                     port: options.port,
-                    // @ts-ignore
-                    createMcpServer: async () => {
-                        const httpServer = createServer();
-                        toolRegistrations.forEach((register) =>
-                            register(httpServer)
-                        );
-                        return httpServer;
-                    },
+                    allowedHosts: options.allowedHost,
+                    allowedOrigins: options.allowedOrigin,
                 });
             } else {
-                const transport = new StdioServerTransport();
-                await server.connect(transport);
+                serveStdio(() => createRegisteredServer());
                 console.error('12306 MCP Server running on stdio @Joooook');
             }
         } catch (error) {
