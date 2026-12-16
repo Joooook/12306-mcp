@@ -24,8 +24,9 @@
   "license": "MIT",
   "description": "This is a 12306 ticket search server based on the Model Context Protocol (MCP). ",
   "dependencies": {
-    "@modelcontextprotocol/server": "^2.0.0",
-    "@modelcontextprotocol/server-legacy": "^2.0.0",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.5.0",
+    "@modelcontextprotocol/server-legacy": "^2.5.0",
     "axios": "^1.19.0",
     "commander": "^14.0.3",
     "date-fns": "^4.4.0",

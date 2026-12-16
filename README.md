@@ -55,16 +55,15 @@ npx -y 12306-mcp
 npx -y 12306-mcp --port [端口号]
 ~~~
 
-The HTTP server exposes Streamable HTTP at `/mcp` and keeps the legacy SSE
-transport at `/sse` with client messages posted to `/message`.
+指定 `--host` 或 `--port` 可启动 HTTP 服务。端口依次取自 `--port`、环境变量 `PORT` 和默认值 `8080`。仅设置 `PORT` 时仍使用 stdio。
+
+`/mcp` 支持 2025 年的 MCP 协议版本和 `2026-07-28` 版本。旧版 SSE 客户端可连接 `/sse`，并向 `/message` 发送消息。三个路径均兼容末尾的 `/`。
 
 HTTP 服务默认只允许来自 `localhost`、`127.0.0.1` 和 `[::1]` 的 Host 与
 Origin，本地访问无需额外配置白名单。
 
 使用 `--host 0.0.0.0` 只表示监听所有网络接口，不会自动允许远程 Host。
-远程访问时必须通过 `--allowed-host` 添加客户端实际使用的 IP 地址或域名；
-如果由浏览器调用，还需要通过 `--allowed-origin` 添加网页来源的主机名。
-白名单值不包含协议和端口：
+通过 `--allowed-host` 添加服务收到的 Host 主机名或 IP 地址。浏览器请求携带 Origin 时，通过 `--allowed-origin` 添加网页来源的主机名。两项都省略协议和端口。
 
 ~~~bash
 npx -y 12306-mcp --host 0.0.0.0 --port 8080 \
@@ -72,8 +71,7 @@ npx -y 12306-mcp --host 0.0.0.0 --port 8080 \
   --allowed-origin client.example.com
 ~~~
 
-普通 MCP 客户端通常不发送 Origin，请求远程服务时只需配置
-`--allowed-host`。
+`--allowed-origin` 仅用于校验请求来源。浏览器跨域调用还需由反向代理处理 CORS 预检（`OPTIONS`），并为允许的来源设置跨域响应头。普通 MCP 客户端通常只需配置 `--allowed-host`。
 
 ### Runtime requirements
 
@@ -106,7 +104,7 @@ docker run --rm -it 12306-mcp npx 12306-mcp
 ### Docker-http
 ~~~bash
 docker build . -t 12306-mcp
-docker run -p [your_port]:8080 -d 12306-mcp npx 12306-mcp --port 8080
+docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0.0 --port 8080
 ~~~
 
 

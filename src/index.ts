@@ -4,6 +4,7 @@
 import { program } from 'commander';
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'node:http';
 import { AddressInfo } from 'node:net';
+import { toNodeHandler } from '@modelcontextprotocol/node';
 import {
     createMcpHandler,
     localhostAllowedHostnames,
@@ -13,7 +14,7 @@ import {
     validateOriginHeader,
 } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { SSEServerTransport } from '@modelcontextprotocol/server-legacy';
+import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import axios from 'axios';
 import { z } from 'zod';
 import { format, parse } from 'date-fns';
@@ -1512,11 +1513,7 @@ registerTool(
             searchUrl,
             searchParams
         );
-        if (
-            searchResponse == null ||
-            searchResponse.data.length == 0 ||
-            searchResponse.data == undefined
-        ) {
+        if (searchResponse?.data == null || searchResponse.data.length == 0) {
             return {
                 content: [
                     {
@@ -1560,9 +1557,16 @@ registerTool(
                 ],
             };
         }
-        const routeStationsInfo = parseRouteStationsInfo(
-            queryResponse.data.data
-        );
+        const routeStationsData = queryResponse.data.data;
+        if (routeStationsData == null) {
+            return {
+                content: [
+                    { type: 'text', text: '未查询到相关车次信息。' },
+                ],
+            };
+        }
+        const routeStationsInfo =
+            parseRouteStationsInfo(routeStationsData);
         if (routeStationsInfo.length == 0) {
             return {
                 content: [{ type: 'text', text: '未查询到相关车次信息。' }],
@@ -1645,18 +1649,10 @@ interface HttpServerOptions {
     allowedOrigins?: string[];
 }
 
-interface McpHttpEndpoint {
-    url: string;
-    sseUrl: string;
-    port: number;
-    close: () => Promise<void>;
-}
-
 const DEFAULT_HTTP_PORT = 8080;
 const MCP_HTTP_PATH = '/mcp';
 const SSE_PATH = '/sse';
 const SSE_MESSAGE_PATH = '/message';
-const MAX_HTTP_BODY_SIZE = 4 * 1024 * 1024;
 
 function sendTextResponse(
     res: ServerResponse,
@@ -1702,83 +1698,16 @@ function validateHttpRequest(
     return false;
 }
 
-async function readRequestBody(req: IncomingMessage): Promise<string | undefined> {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        size += buffer.byteLength;
-        if (size > MAX_HTTP_BODY_SIZE) {
-            throw new Error('HTTP request body is too large.');
-        }
-        chunks.push(buffer);
-    }
-    return chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : undefined;
-}
-
-async function toWebRequest(req: IncomingMessage): Promise<Request> {
-    const method = (req.method ?? 'GET').toUpperCase();
-    const host = req.headers.host ?? 'localhost';
-    const url = new URL(req.url ?? '/', `http://${host}`);
-    const headers = new Headers();
-    for (const [name, value] of Object.entries(req.headers)) {
-        if (value === undefined) {
-            continue;
-        }
-        if (Array.isArray(value)) {
-            value.forEach((entry) => headers.append(name, entry));
-        } else {
-            headers.set(name, value);
-        }
-    }
-    const body =
-        method === 'GET' || method === 'HEAD'
-            ? undefined
-            : await readRequestBody(req);
-    return new Request(url, {
-        method,
-        headers,
-        body,
-    });
-}
-
-async function writeWebResponse(res: ServerResponse, response: Response) {
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, name) => {
-        headers[name] = value;
-    });
-    res.writeHead(response.status, headers);
-    if (response.body === null) {
-        res.end();
-        return;
-    }
-    for await (const chunk of response.body) {
-        res.write(chunk);
-    }
-    res.end();
-}
-
-function getRequestPath(req: IncomingMessage): string {
-    const host = req.headers.host ?? 'localhost';
-    return new URL(req.url ?? '/', `http://${host}`).pathname;
-}
-
-function getRequestSessionId(req: IncomingMessage): string | null {
-    const host = req.headers.host ?? 'localhost';
-    return new URL(req.url ?? '/', `http://${host}`).searchParams.get(
-        'sessionId'
-    );
-}
-
 async function startMcpHttpServer({
     host,
     port,
     allowedHosts,
     allowedOrigins,
-}: HttpServerOptions): Promise<McpHttpEndpoint> {
-    const listenPort = port === undefined ? DEFAULT_HTTP_PORT : Number(port);
+}: HttpServerOptions): Promise<void> {
+    const configuredPort = port ?? (process.env.PORT?.trim() || DEFAULT_HTTP_PORT);
+    const listenPort = Number(configuredPort);
     if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535) {
-        throw new Error(`Invalid port: ${port}`);
+        throw new Error(`Invalid port: ${configuredPort}`);
     }
 
     const streamableHandler = createMcpHandler(
@@ -1787,11 +1716,9 @@ async function startMcpHttpServer({
             onerror: (error) => console.error('MCP HTTP transport error:', error),
         }
     );
-    const handleStreamableHttp = async (req: IncomingMessage, res: ServerResponse) => {
-        const request = await toWebRequest(req);
-        const response = await streamableHandler.fetch(request);
-        await writeWebResponse(res, response);
-    };
+    const handleStreamableHttp = toNodeHandler(streamableHandler, {
+        onerror: (error) => console.error('MCP HTTP adapter error:', error),
+    });
     const sseTransports = new Map<string, SSEServerTransport>();
     const allowedHostnames = Array.from(
         new Set([...localhostAllowedHostnames(), ...(allowedHosts ?? [])])
@@ -1812,7 +1739,8 @@ async function startMcpHttpServer({
             ) {
                 return;
             }
-            const path = getRequestPath(req);
+            const url = new URL(req.url ?? '/', 'http://localhost');
+            const path = url.pathname.replace(/\/$/, '');
             if (path === MCP_HTTP_PATH) {
                 await handleStreamableHttp(req, res);
                 return;
@@ -1829,7 +1757,7 @@ async function startMcpHttpServer({
                 return;
             }
             if (path === SSE_MESSAGE_PATH && req.method === 'POST') {
-                const sessionId = getRequestSessionId(req);
+                const sessionId = url.searchParams.get('sessionId');
                 const transport =
                     sessionId === null ? undefined : sseTransports.get(sessionId);
                 if (transport === undefined) {
@@ -1863,25 +1791,6 @@ async function startMcpHttpServer({
     const baseUrl = `http://${publicHost}:${address.port}`;
     console.error(`12306 MCP Server running on HTTP ${baseUrl}${MCP_HTTP_PATH}`);
     console.error(`12306 MCP Server running on SSE ${baseUrl}${SSE_PATH}`);
-
-    return {
-        url: `${baseUrl}${MCP_HTTP_PATH}`,
-        sseUrl: `${baseUrl}${SSE_PATH}`,
-        port: address.port,
-        close: async () => {
-            await Promise.all(
-                Array.from(sseTransports.values()).map((transport) =>
-                    transport.close()
-                )
-            );
-            await streamableHandler.close();
-            await new Promise<void>((resolve, reject) => {
-                httpServer.close((error) =>
-                    error === undefined ? resolve() : reject(error)
-                );
-            });
-        },
-    };
 }
 
 async function init() {}
@@ -1894,14 +1803,14 @@ program
         '--host <host>',
         'host to bind server to. Default is localhost. Use 0.0.0.0 to bind to all interfaces.'
     )
-    .option('--port <port>', 'port to listen on for SSE and HTTP transport.')
+    .option('--port <port>', 'HTTP and SSE port. Defaults to PORT or 8080.')
     .option(
         '--allowed-host <hostname...>',
         'additional allowed Host header hostname(s), without ports.'
     )
     .option(
         '--allowed-origin <hostname...>',
-        'additional allowed Origin hostname(s), without schemes or ports.'
+        'allowed Origin hostnames without schemes or ports. Configure CORS at the reverse proxy.'
     )
     .action(async (options) => {
         try {
