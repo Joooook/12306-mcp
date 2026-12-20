@@ -17,7 +17,7 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import axios from 'axios';
 import { z } from 'zod';
-import { format, parse } from 'date-fns';
+import { differenceInCalendarDays, format, parse, subDays } from 'date-fns';
 import { toZonedTime } from 'date-fns-tz';
 import {
     InterlineData,
@@ -784,6 +784,16 @@ function checkDate(date: string): boolean {
     return inputInShanghai >= nowInShanghai;
 }
 
+function getPresaleHint(date: string, now = new Date()): string | null {
+    const today = toZonedTime(now, 'Asia/Shanghai');
+    const travelDate = parse(date, 'yyyy-MM-dd', today);
+    if (differenceInCalendarDays(travelDate, today) > 14) {
+        const saleDate = format(subDays(travelDate, 14), 'yyyy-MM-dd');
+        return `12306通常提前15天（含当天）预售车票，所选日期的车票可能尚未开售，预计于${saleDate}开售，具体起售时间因车站而异。`;
+    }
+    return null;
+}
+
 async function make12306Request<T>(
     url: string | URL,
     scheme: URLSearchParams = new URLSearchParams(),
@@ -1155,6 +1165,19 @@ registerTool(
                 ],
             };
         }
+        if (
+            !Array.isArray(queryResponse.data?.result) ||
+            (queryResponse.data.result.length > 0 && !queryResponse.data.map)
+        ) {
+            return {
+                content: [
+                    {
+                        type: 'text',
+                        text: getPresaleHint(date) ?? 'Error: get tickets data failed. ',
+                    },
+                ],
+            };
+        }
         const ticketsData = parseTicketsData(queryResponse.data.result);
         let ticketsInfo: TicketInfo[];
         try {
@@ -1402,18 +1425,30 @@ registerTool(
                 };
             }
             // 请求成功，但查询有误
-            if (typeof queryResponse.data == 'string') {
+            if (
+                typeof queryResponse.data === 'string' ||
+                !Array.isArray(queryResponse.data?.middleList)
+            ) {
+                if (interlineData.length > 0) {
+                    break;
+                }
                 return {
                     content: [
                         {
                             type: 'text',
-                            text: `很抱歉，未查到相关的列车余票。(${queryResponse.errorMsg})`,
+                            text: getPresaleHint(date) ??
+                                (queryResponse.errorMsg
+                                    ? `很抱歉，未查到相关的列车余票。(${queryResponse.errorMsg})`
+                                    : '很抱歉，未查到相关的列车余票。'),
                         },
                     ],
                 };
             }
             interlineData = interlineData.concat(queryResponse.data.middleList);
-            if (queryResponse.data.can_query == 'N') {
+            if (
+                queryResponse.data.can_query == 'N' ||
+                queryResponse.data.result_index == null
+            ) {
                 break;
             }
             queryParams.set(
