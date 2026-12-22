@@ -340,7 +340,7 @@ function parseTicketsData(rawData) {
     }
     return result;
 }
-function parseTicketsInfo(ticketsData, map) {
+function parseTicketsInfo(ticketsData, map, date) {
     const result = [];
     for (const ticket of ticketsData) {
         const prices = extractPrices(ticket.yp_info_new, ticket.seat_discount_info, ticket);
@@ -349,7 +349,7 @@ function parseTicketsInfo(ticketsData, map) {
         const startMinutes = parseInt(ticket.start_time.split(':')[1]);
         const durationHours = parseInt(ticket.lishi.split(':')[0]);
         const durationMinutes = parseInt(ticket.lishi.split(':')[1]);
-        const startDate = parse(ticket.start_train_date, 'yyyyMMdd', new Date());
+        const startDate = parse(date, 'yyyy-MM-dd', new Date());
         startDate.setHours(startHours, startMinutes);
         const arriveDate = new Date(startDate);
         arriveDate.setHours(startHours + durationHours, startMinutes + durationMinutes);
@@ -480,23 +480,20 @@ function filterTicketsInfo(ticketsInfo, trainFilterFlags, earliestStartTime = 0,
     }
     return result.slice(0, limitedNum);
 }
-function parseInterlinesTicketInfo(interlineTicketsData) {
+function parseInterlinesTicketInfo(ticket) {
     const result = [];
-    for (const interlineTicketData of interlineTicketsData) {
+    const first = ticket.fullList[0];
+    const [hours, minutes] = first.start_time.split(':').map(Number);
+    const [durationHours, durationMinutes] = first.lishi.split(':').map(Number);
+    const firstArrival = parse(ticket.train_date, 'yyyy-MM-dd', new Date());
+    firstArrival.setHours(hours + durationHours, minutes + durationMinutes);
+    for (const [index, interlineTicketData] of ticket.fullList.entries()) {
         const prices = extractPrices(interlineTicketData.yp_info, interlineTicketData.seat_discount_info, interlineTicketData);
-        const startHours = parseInt(interlineTicketData.start_time.split(':')[0]);
-        const startMinutes = parseInt(interlineTicketData.start_time.split(':')[1]);
-        const durationHours = parseInt(interlineTicketData.lishi.split(':')[0]);
-        const durationMinutes = parseInt(interlineTicketData.lishi.split(':')[1]);
-        const startDate = parse(interlineTicketData.start_train_date, 'yyyyMMdd', new Date());
-        startDate.setHours(startHours, startMinutes);
-        const arriveDate = new Date(startDate);
-        arriveDate.setHours(startHours + durationHours, startMinutes + durationMinutes);
         result.push({
             train_no: interlineTicketData.train_no,
             start_train_code: interlineTicketData.station_train_code,
-            start_date: format(startDate, 'yyyy-MM-dd'),
-            arrive_date: format(arriveDate, 'yyyy-MM-dd'),
+            start_date: index === 0 ? ticket.train_date : ticket.middle_date,
+            arrive_date: index === 0 ? format(firstArrival, 'yyyy-MM-dd') : ticket.arrive_date,
             start_time: interlineTicketData.start_time,
             arrive_time: interlineTicketData.arrive_time,
             lishi: interlineTicketData.lishi,
@@ -513,7 +510,7 @@ function parseInterlinesTicketInfo(interlineTicketsData) {
 function parseInterlinesInfo(interlineData) {
     const result = [];
     for (const ticket of interlineData) {
-        const interlineTickets = parseInterlinesTicketInfo(ticket.fullList);
+        const interlineTickets = parseInterlinesTicketInfo(ticket);
         const [first, second] = interlineTickets;
         const lishi = extractLishi(ticket.all_lishi);
         result.push({
@@ -923,7 +920,7 @@ registerTool('get-tickets', '查询12306余票信息。', {
         to.matches(ticket.to_station_telecode));
     let ticketsInfo;
     try {
-        ticketsInfo = parseTicketsInfo(ticketsData, queryResponse.data.map);
+        ticketsInfo = parseTicketsInfo(ticketsData, queryResponse.data.map, date);
     }
     catch (error) {
         console.error('Error: parse tickets info failed. ', error);
@@ -1072,7 +1069,9 @@ registerTool('get-interline-tickets', '查询12306中转余票信息。尚且只
             ],
         };
     }
-    var interlineData = [];
+    const interlineTicketsInfo = [];
+    const seenTrips = new Set();
+    const sortRequested = Object.hasOwn(TIME_COMPARETOR, sortFlag);
     const queryParams = new URLSearchParams({
         train_date: date,
         from_station_telecode: from.queryCode,
@@ -1084,7 +1083,8 @@ registerTool('get-interline-tickets', '查询12306中转余票信息。尚且只
         purpose_codes: '00', // 00: 成人票 0X: 学生票
         channel: 'E', // 没搞清楚什么用
     });
-    while (interlineData.length < limitedNum) {
+    // shortcut: read at most three pages; with sortFlag the result only covers candidates read so far.
+    for (let page = 0; page < 3; page++) {
         const queryResponse = await make12306Request(queryUrl, queryParams, { Cookie: formatCookies(cookies) });
         // 处理请求错误
         if (queryResponse === null || queryResponse === undefined) {
@@ -1112,6 +1112,7 @@ registerTool('get-interline-tickets', '查询12306中转余票信息。尚且只
         if (!Array.isArray(middleList)) {
             return { content: [{ type: 'text', text: 'Error: Invalid interline response.' }] };
         }
+        const matched = [];
         for (const ticket of middleList) {
             const legs = ticket?.fullList;
             if (!Array.isArray(legs) || legs.length !== 2)
@@ -1124,29 +1125,47 @@ registerTool('get-interline-tickets', '查询12306中转余票信息。尚且只
             if (middle && (!middle.matches(first.to_station_telecode) ||
                 !middle.matches(second.from_station_telecode)))
                 continue;
-            interlineData.push(ticket);
+            matched.push(ticket);
+        }
+        let pageTickets;
+        try {
+            pageTickets = parseInterlinesInfo(matched);
+        }
+        catch (error) {
+            return {
+                content: [
+                    {
+                        type: 'text',
+                        text: `Error: parse tickets info failed. ${error}`,
+                    },
+                ],
+            };
+        }
+        const qualifying = filterTicketsInfo(pageTickets, trainFilterFlags, earliestStartTime, latestStartTime);
+        for (const trip of qualifying) {
+            const key = JSON.stringify(trip.ticketList.map((leg) => [
+                leg.train_no,
+                leg.start_date,
+                leg.start_time,
+                leg.from_station_telecode,
+                leg.to_station_telecode,
+            ]));
+            if (seenTrips.has(key))
+                continue;
+            seenTrips.add(key);
+            interlineTicketsInfo.push(trip);
         }
         // 整页都被过滤时，只有游标前进才能继续查询。
-        if (can_query !== 'Y' || !(Number(result_index) > Number(queryParams.get('result_index'))))
+        if (can_query !== 'Y' ||
+            !(Number(result_index) > Number(queryParams.get('result_index')))) {
+            break;
+        }
+        if (!sortRequested && interlineTicketsInfo.length >= limitedNum)
             break;
         queryParams.set('result_index', String(result_index));
     }
     // 请求和查询都没问题
-    let interlineTicketsInfo;
-    try {
-        interlineTicketsInfo = parseInterlinesInfo(interlineData);
-    }
-    catch (error) {
-        return {
-            content: [
-                {
-                    type: 'text',
-                    text: `Error: parse tickets info failed. ${error}`,
-                },
-            ],
-        };
-    }
-    const filteredInterlineTicketsInfo = filterTicketsInfo(interlineTicketsInfo, trainFilterFlags, earliestStartTime, latestStartTime, sortFlag, sortReverse, limitedNum);
+    const filteredInterlineTicketsInfo = filterTicketsInfo(interlineTicketsInfo, '', 0, 24, sortFlag, sortReverse, limitedNum);
     var formatedResult;
     switch (format) {
         case 'json':

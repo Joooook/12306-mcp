@@ -37,7 +37,9 @@ const allRows = [
     direct('G4', 'VNP', 'SHH'),
 ];
 let interlineRows = [];
+let interlinePages = null;
 const cursors = [];
+after(() => { interlinePages = null; });
 
 mock.method(program, 'parse', () => program);
 mock.method(globalThis, 'fetch', async () => new Response(null, { headers: { 'Set-Cookie': 'test=1' } }));
@@ -54,7 +56,7 @@ mock.method(axios, 'get', async value => {
         case '/lcquery/queryG':
             const cursor = Number(url.searchParams.get('result_index'));
             cursors.push(cursor);
-            return { data: { data: { flag: true, can_query: 'N', result_index: cursor, middleList: interlineRows } } };
+            return { data: { data: interlinePages?.[cursor] ?? { flag: true, can_query: 'N', result_index: cursor, middleList: interlineRows } } };
         default: assert.fail(`Unexpected request: ${url.pathname}`);
     }
 });
@@ -87,6 +89,53 @@ async function call(name, overrides = {}) {
     assert.ok(!result.isError, JSON.stringify(result));
     return JSON.parse(result.content[0].text);
 }
+
+test('direct: boarding date comes from the query date, not start_train_date', async () => {
+    const rows = await call('get-tickets', { fromStation: 'VNP', toStation: 'AOH' });
+    assert.equal(rows[0].start_date, date);
+    assert.equal(rows[0].arrive_date, date);
+    // G3 departs 23:50 and arrives next day.
+    assert.equal(rows[1].start_date, date);
+    assert.equal(rows[1].arrive_date, '2100-01-01');
+});
+
+test('transfer: midnight wait separates first arrival from second boarding', async () => {
+    const next = '2100-01-01';
+    const row = trip();
+    row.fullList[0].start_train_date = '20991230';
+    row.fullList[1] = leg('G4791', 'NKH', 'AOH', '00:10', '01:17', '01:07');
+    interlineRows = [{ ...row, middle_date: next, arrive_date: next, arrive_time: '01:17',
+        all_lishi: '5小时27分钟', all_lishi_minutes: 327 }];
+    const [result] = await call('get-interline-tickets', { middleStation: 'NKH', limitedNum: 1 });
+    assert.deepEqual(result.ticketList.map(t => [t.start_date, t.arrive_date]),
+        [[date, date], [next, next]]);
+});
+
+test('transfer: keeps reading pages until enough qualifying results', async () => {
+    const nonG = (train) => {
+        const row = trip();
+        row.fullList[0].station_train_code = train;
+        row.fullList[1].station_train_code = train;
+        return row;
+    };
+    const another = trip();
+    another.fullList[1].train_no = 'G4792';
+    another.fullList[1].station_train_code = 'G4792';
+    interlinePages = {
+        0: { flag: true, can_query: 'Y', result_index: 10, middleList: [nonG('K1'), nonG('K2'), nonG('K3')] },
+        10: { flag: true, can_query: 'Y', result_index: 20, middleList: [trip()] },
+        20: { flag: true, can_query: 'N', result_index: 20, middleList: [another] },
+    };
+    cursors.length = 0;
+    try {
+        const rows = await call('get-interline-tickets', { fromStation: 'VNP', toStation: 'AOH', trainFilterFlags: 'G', limitedNum: 2 });
+        assert.deepEqual(cursors, [0, 10, 20]);
+        assert.equal(rows.length, 2);
+    } finally {
+        interlinePages = null;
+        cursors.length = 0;
+    }
+});
 
 test('direct: filters actual station codes before sorting and limiting', async () => {
     const [first] = await call('get-tickets', { limitedNum: 1 });
