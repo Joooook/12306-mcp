@@ -8,7 +8,7 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import axios from 'axios';
 import { z } from 'zod';
-import { format, parse } from 'date-fns';
+import { differenceInCalendarDays, format, parse, subDays } from 'date-fns';
 import { toZonedTime } from 'date-fns-tz';
 import { StationDataKeys, TicketDataKeys, } from './types.js';
 const VERSION = '0.3.10';
@@ -661,6 +661,15 @@ function checkDate(date) {
     inputInShanghai.setHours(0, 0, 0, 0);
     return inputInShanghai >= nowInShanghai;
 }
+function getPresaleHint(date, now = new Date()) {
+    const today = toZonedTime(now, 'Asia/Shanghai');
+    const travelDate = parse(date, 'yyyy-MM-dd', today);
+    if (differenceInCalendarDays(travelDate, today) > 14) {
+        const saleDate = format(subDays(travelDate, 14), 'yyyy-MM-dd');
+        return `12306通常提前15天（含当天）预售车票，所选日期的车票可能尚未开售，预计于${saleDate}开售，具体起售时间因车站而异。`;
+    }
+    return null;
+}
 async function make12306Request(url, scheme = new URLSearchParams(), headers = {}) {
     try {
         const response = await axios.get(url + '?' + scheme.toString(), {
@@ -916,6 +925,17 @@ registerTool('get-tickets', '查询12306余票信息。', {
             ],
         };
     }
+    if (!Array.isArray(queryResponse.data?.result) ||
+        (queryResponse.data.result.length > 0 && !queryResponse.data.map)) {
+        return {
+            content: [
+                {
+                    type: 'text',
+                    text: getPresaleHint(date) ?? 'Error: get tickets data failed. ',
+                },
+            ],
+        };
+    }
     const ticketsData = parseTicketsData(queryResponse.data.result).filter((ticket) => from.matches(ticket.from_station_telecode) &&
         to.matches(ticket.to_station_telecode));
     let ticketsInfo;
@@ -1098,20 +1118,24 @@ registerTool('get-interline-tickets', '查询12306中转余票信息。尚且只
             };
         }
         // 请求成功，但查询有误
-        if (typeof queryResponse.data == 'string') {
+        if (typeof queryResponse.data === 'string' ||
+            !Array.isArray(queryResponse.data?.middleList)) {
+            if (interlineTicketsInfo.length > 0) {
+                break;
+            }
             return {
                 content: [
                     {
                         type: 'text',
-                        text: `很抱歉，未查到相关的列车余票。(${queryResponse.errorMsg})`,
+                        text: getPresaleHint(date) ??
+                            (queryResponse.errorMsg
+                                ? `很抱歉，未查到相关的列车余票。(${queryResponse.errorMsg})`
+                                : '很抱歉，未查到相关的列车余票。'),
                     },
                 ],
             };
         }
         const { middleList, can_query, result_index } = queryResponse.data;
-        if (!Array.isArray(middleList)) {
-            return { content: [{ type: 'text', text: 'Error: Invalid interline response.' }] };
-        }
         const matched = [];
         for (const ticket of middleList) {
             const legs = ticket?.fullList;

@@ -16,6 +16,17 @@ A 12306 ticket search server based on the Model Context Protocol (MCP). The serv
 
 **如需Skill -> https://github.com/Joooook/12306-skill**
 
+## <div align="center">🍬Sponsor‌</div>
+[![12306-mcp × Infistar 无限星河AI](https://files.seeusercontent.com/2026/12/17/o3xY/12306-mcp-README-2_1.png)](https://www.infistar.cc/register?aff=SAV3MB3Z&ref_source=link)
+12306-mcp × Infistar 无限星河AI｜Claude、GPT、Gemini、Grok、DeepSeek 等全家桶，一个 Key，官方价的零头
+- 💥 低至官方 0.1 折，省 99%：同样的模型，只花官方价的零头
+- ✅ 官方渠道，100% 官方纯血模型：不降智、不掺水，每个模型都能验真
+- ⚡ 上千线路安全冗余自动切换：一条线出问题马上换下一条，不再总是报错
+- 🧩 200+ 个模型、16 个品牌：文本、图片、视频一个 Key 全搞定
+- 🏆 100+ 顶级开源项目都在推荐，最高 10 万+ star
+- 🎯 接入 Claude、GPT、DeepSeek 等模型跑 12306 查票与行程规划，日常高频调用更省心
+- 🎁 12306-mcp用户专属：通过[专属链接](https://www.infistar.cc/register?aff=SAV3MB3Z&ref_source=link)注册直接送 ¥5
+
 ## <div align="center">🚩Features</div>
 <div align="center"> 
 
