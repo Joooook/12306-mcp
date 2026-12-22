@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { after, mock, test } from 'node:test';
+import axios from 'axios';
+import { program } from 'commander';
+import { TicketDataKeys } from '../build/types.js';
+
+const date = '2099-12-31';
+const stations = [
+    ['北京', 'BJP', '北京'], ['北京南', 'VNP', '北京'], ['北京丰台', 'FTP', '北京'],
+    ['南京南', 'NKH', '南京'], ['南京', 'NJH', '南京'],
+    ['上海虹桥', 'AOH', '上海'], ['上海', 'SHH', '上海'],
+];
+const stationMap = Object.fromEntries(stations.map(([name, code]) => [code, name]));
+const direct = (train, from, to = 'AOH', overrides = {}) => {
+    const row = {
+        station_train_code: train, from_station_telecode: from, to_station_telecode: to,
+        start_time: '00:22', arrive_time: '02:05', lishi: '01:43', start_train_date: '20991230',
+        ...overrides,
+    };
+    return TicketDataKeys.map(key => row[key] ?? '').join('|');
+};
+const leg = (train, from, to, start, end, duration) => ({
+    train_no: train, station_train_code: train, from_station_telecode: from,
+    to_station_telecode: to, from_station_name: stationMap[from], to_station_name: stationMap[to],
+    start_time: start, arrive_time: end, lishi: duration, start_train_date: '20991231',
+    yp_info: '', seat_discount_info: '', dw_flag: '',
+});
+const trip = (from = 'VNP', to = 'AOH') => ({
+    train_date: date, middle_date: date, arrive_date: date, start_time: '19:50',
+    arrive_time: '23:30', all_lishi: '3小时40分钟', all_lishi_minutes: 220, wait_time_minutes: 40,
+    wait_time: '40分钟', same_station: '1', same_train: 'N',
+    fullList: [leg('G65', from, 'NKH', '19:50', '23:30', '03:40'), leg('G4791', 'NKH', to, '23:30', '23:30', '00:00')],
+});
+const allRows = [
+    direct('G1', 'FTP'), direct('G2', 'VNP'),
+    direct('G3', 'VNP', 'AOH', { start_time: '23:50', arrive_time: '00:10', lishi: '00:20' }),
+    direct('G4', 'VNP', 'SHH'),
+];
+let interlineRows = [];
+const cursors = [];
+
+mock.method(program, 'parse', () => program);
+mock.method(globalThis, 'fetch', async () => new Response(null, { headers: { 'Set-Cookie': 'test=1' } }));
+mock.method(axios, 'get', async value => {
+    const url = new URL(value);
+    switch (url.pathname) {
+        case '/otn/lcQuery/init': return { data: " var lc_search_url = '/lcquery/queryG'" };
+        case '/otn/leftTicket/init': return { data: " var CLeftTicketUrl = 'leftTicket/query'" };
+        case '/index/': return { data: './script/core/common/station_name.test.js' };
+        case '/index/script/core/common/station_name.test.js':
+            return { data: `var station_names ='${stations.map(([name, code, city]) => ['@a', name, code, '', '', '', '', city, '', ''].join('|')).join('|')}';` };
+        case '/otn/leftTicket/query':
+            return { data: { data: { map: stationMap, result: allRows } } };
+        case '/lcquery/queryG':
+            const cursor = Number(url.searchParams.get('result_index'));
+            cursors.push(cursor);
+            return { data: { data: { flag: true, can_query: 'N', result_index: cursor, middleList: interlineRows } } };
+        default: assert.fail(`Unexpected request: ${url.pathname}`);
+    }
+});
+
+const { server } = await import('../build/index.js');
+const pending = new Map();
+const transport = {
+    async start() {}, async close() {},
+    async send(message) { pending.get(message.id)?.(message); },
+};
+await server.connect(transport);
+after(() => server.close());
+let id = 0;
+async function rpc(method, params) {
+    const requestId = ++id;
+    const reply = await new Promise(resolve => {
+        pending.set(requestId, resolve);
+        transport.onmessage({ jsonrpc: '2.0', id: requestId, method, params });
+    });
+    pending.delete(requestId);
+    assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+    return reply.result;
+}
+await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+transport.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+const args = { date, fromStation: 'VNP', toStation: 'AOH', format: 'json' };
+async function call(name, overrides = {}) {
+    const result = await rpc('tools/call', { name, arguments: { ...args, ...overrides } });
+    assert.ok(!result.isError, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+}
+
+test('direct: filters actual station codes before sorting and limiting', async () => {
+    const [first] = await call('get-tickets', { limitedNum: 1 });
+    assert.equal(first.start_train_code, 'G2');
+    assert.equal(first.from_station_telecode, 'VNP');
+    const rows = await call('get-tickets');
+    assert.deepEqual(rows.map(row => row.start_train_code), ['G2', 'G3']);
+});
+
+test('direct: default scope treats city names as whole-city and specific stations as exact', async () => {
+    const city = await call('get-tickets', { fromStation: '北京', limitedNum: 0 });
+    assert.deepEqual(city.map(row => row.start_train_code), ['G1', 'G2', 'G3']);
+    const exact = await call('get-tickets', { fromStation: '北京南', limitedNum: 0 });
+    assert.deepEqual(exact.map(row => row.start_train_code), ['G2', 'G3']);
+    const none = await call('get-tickets', { fromStation: '北京', fromScope: 'exact', limitedNum: 0 });
+    assert.deepEqual(none, []);
+    const codeExact = await call('get-tickets', { fromStation: 'VNP', limitedNum: 0 });
+    assert.deepEqual(codeExact.map(row => row.start_train_code), ['G2', 'G3']);
+});
+
+test('direct: explicit city scope expands a representative station code', async () => {
+    const rows = await call('get-tickets', { fromStation: 'BJP', fromScope: 'city', limitedNum: 0 });
+    assert.deepEqual(rows.map(row => row.start_train_code), ['G1', 'G2', 'G3']);
+    const stationWithSuffix = await call('get-tickets', { toStation: '上海', toScope: 'city', limitedNum: 0 });
+    assert.deepEqual(stationWithSuffix.map(row => row.start_train_code), ['G2', 'G3', 'G4']);
+});
+
+test('transfer: total duration pads minutes and hours', async () => {
+    interlineRows = [trip()];
+    assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '03:40');
+    const short = trip();
+    short.all_lishi = '5小时5分钟';
+    short.all_lishi_minutes = 305;
+    short.arrive_time = '00:55';
+    short.fullList[1].arrive_time = '00:55';
+    short.fullList[1].lishi = '01:25';
+    interlineRows = [short];
+    assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '05:05');
+    interlineRows = [{ ...short, all_lishi: '5分钟', all_lishi_minutes: 5 }];
+    assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '00:05');
+});

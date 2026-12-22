@@ -247,18 +247,50 @@ async function getCookie() {
 function parseStationCode(station) {
     // 判断fromStation和toStation是中文名还是station_code，如果是中文名则转换为station_code，如果转换失败则fromStation或toStation置为null
     const regex = /^[A-Z]+$/;
-    if (regex.test(station) && Object.keys(STATIONS).includes(station)) {
+    if (regex.test(station) && Object.hasOwn(STATIONS, station)) {
         return station;
     }
     else {
         station = station.endsWith('站')
             ? station.substring(0, station.length - 1)
             : station;
-        if (Object.keys(NAME_STATIONS).includes(station)) {
+        if (Object.hasOwn(NAME_STATIONS, station)) {
             return NAME_STATIONS[station].station_code;
         }
     }
     return null;
+}
+const stationScopeSchema = z.enum(['auto', 'exact', 'city']).default('auto');
+function resolveStation(station, scope) {
+    const code = parseStationCode(station);
+    const name = station.endsWith('站')
+        ? station.substring(0, station.length - 1)
+        : station;
+    const isCityName = Object.hasOwn(CITY_STATIONS, name);
+    const city = scope === 'auto'
+        ? isCityName
+            ? name
+            : undefined
+        : scope === 'city'
+            ? isCityName
+                ? name
+                : code === null
+                    ? name
+                    : STATIONS[code].city
+            : undefined;
+    if (city !== undefined && Object.hasOwn(CITY_STATIONS, city)) {
+        const stations = CITY_STATIONS[city];
+        const representative = Object.hasOwn(CITY_CODES, city)
+            ? CITY_CODES[city].station_code
+            : undefined;
+        return {
+            queryCode: representative ?? code ?? stations[0].station_code,
+            matches: (actual) => stations.some((s) => s.station_code === actual),
+        };
+    }
+    return code === null
+        ? null
+        : { queryCode: code, matches: (actual) => actual === code };
 }
 function parseRouteStationsData(rawData) {
     const result = [];
@@ -554,10 +586,7 @@ function extractLishi(all_lishi) {
     if (!match) {
         throw new Error('extractLishi失败，没有匹配到关键词');
     }
-    if (!match[1]) {
-        return `00:${match[2]}`;
-    }
-    return `${match[1].padStart(2, '0')}:${match[2]}`;
+    return `${(match[1] ?? '0').padStart(2, '0')}:${match[2].padStart(2, '0')}`;
 }
 function extractPrices(yp_info, seat_discount_info, ticketData) {
     const PRICE_STR_LENGTH = 10;
@@ -711,7 +740,7 @@ registerTool('get-current-date', '获取当前日期，以上海时区（Asia/Sh
 registerTool('get-stations-code-in-city', '通过中文城市名查询该城市 **所有** 火车站的名称及其对应的 `station_code`，结果是一个包含多个车站信息的列表。', {
     city: z.string().describe('中文城市名称，例如："北京", "上海"'),
 }, async ({ city }) => {
-    if (!(city in CITY_STATIONS)) {
+    if (!Object.hasOwn(CITY_STATIONS, city)) {
         return {
             content: [{ type: 'text', text: 'Error: City not found. ' }],
         };
@@ -729,7 +758,7 @@ registerTool('get-station-code-of-citys', '通过中文城市名查询代表该�
 }, async ({ citys }) => {
     let result = {};
     for (const city of citys.split('|')) {
-        if (!(city in CITY_CODES)) {
+        if (!Object.hasOwn(CITY_CODES, city)) {
             result[city] = { error: '未检索到城市。' };
         }
         else {
@@ -750,7 +779,7 @@ registerTool('get-station-code-by-names', '通过具体的中文车站名查询�
         stationName = stationName.endsWith('站')
             ? stationName.substring(0, stationName.length - 1)
             : stationName;
-        if (!(stationName in NAME_STATIONS)) {
+        if (!Object.hasOwn(NAME_STATIONS, stationName)) {
             result[stationName] = { error: '未检索到城市。' };
         }
         else {
@@ -766,7 +795,7 @@ registerTool('get-station-by-telecode', '通过车站的 `station_telecode` 查�
         .string()
         .describe('车站的 `station_telecode` (3位字母编码)'),
 }, async ({ stationTelecode }) => {
-    if (!STATIONS[stationTelecode]) {
+    if (!Object.hasOwn(STATIONS, stationTelecode)) {
         return {
             content: [{ type: 'text', text: 'Error: Station not found. ' }],
         };
@@ -791,6 +820,8 @@ registerTool('get-tickets', '查询12306余票信息。', {
     toStation: z
         .string()
         .describe('到达地的中文名或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）'),
+    fromScope: stationScopeSchema.describe('出发地范围：auto 城市名查全城、具体站名/站码精确匹配；exact 仅指定车站；city 整座城市。'),
+    toScope: stationScopeSchema.describe('到达地范围：auto 城市名查全城、具体站名/站码精确匹配；exact 仅指定车站；city 整座城市。'),
     trainFilterFlags: z
         .string()
         .regex(/^[GDZTKOFS]*$/)
@@ -834,7 +865,7 @@ registerTool('get-tickets', '查询12306余票信息。', {
         .default('text')
         .optional()
         .describe('返回结果格式，默认为text，建议使用text与csv。可选标志：[text, csv, json]'),
-}, async ({ date, fromStation, toStation, trainFilterFlags, earliestStartTime, latestStartTime, sortFlag, sortReverse, limitedNum, format, }) => {
+}, async ({ date, fromStation, toStation, fromScope, toScope, trainFilterFlags, earliestStartTime, latestStartTime, sortFlag, sortReverse, limitedNum, format, }) => {
     // 检查日期是否早于当前日期
     if (!checkDate(date)) {
         return {
@@ -846,24 +877,22 @@ registerTool('get-tickets', '查询12306余票信息。', {
             ],
         };
     }
-    const fromStationResult = parseStationCode(fromStation);
-    const toStationResult = parseStationCode(toStation);
-    if (fromStationResult === null || toStationResult === null) {
+    const from = resolveStation(fromStation, fromScope);
+    const to = resolveStation(toStation, toScope);
+    if (from === null || to === null) {
         return {
             content: [
                 {
                     type: 'text',
-                    text: `Error: Station not found. FromStationResult: ${fromStationResult}, ToStationResult: ${toStationResult}.`,
+                    text: 'Error: Departure or arrival station not found.',
                 },
             ],
         };
     }
-    fromStation = fromStationResult;
-    toStation = toStationResult;
     const queryParams = new URLSearchParams({
         'leftTicketDTO.train_date': date,
-        'leftTicketDTO.from_station': fromStation,
-        'leftTicketDTO.to_station': toStation,
+        'leftTicketDTO.from_station': from.queryCode,
+        'leftTicketDTO.to_station': to.queryCode,
         purpose_codes: 'ADULT',
     });
     const queryUrl = `${API_BASE}/otn/${TICKETS_QUERY_PATH}`;
@@ -886,7 +915,8 @@ registerTool('get-tickets', '查询12306余票信息。', {
             ],
         };
     }
-    const ticketsData = parseTicketsData(queryResponse.data.result);
+    const ticketsData = parseTicketsData(queryResponse.data.result).filter((ticket) => from.matches(ticket.from_station_telecode) &&
+        to.matches(ticket.to_station_telecode));
     let ticketsInfo;
     try {
         ticketsInfo = parseTicketsInfo(ticketsData, queryResponse.data.map);

@@ -109,6 +109,10 @@ docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0
 
 
 
+### 查询范围
+
+`get-tickets` 默认把城市名（如 `北京`）当作全城、把具体站名或站码（如 `北京南`、`VNP`）当作该站。若用 `get-station-code-of-citys` 返回的代表站码查全城，请显式传 `fromScope: "city"` 或 `toScope: "city"`；对与城市同名的车站可用 `exact` 只查该站。
+
 ## <div align="center">📚Documentation</div>
 
 - [服务原理详解](./docs/principle.md)  12306-MCP服务的工作原理
