@@ -4,7 +4,7 @@
   "main": "build/index.js",
   "scripts": {
     "prebuild": "run-script-os",
-    "prebuild:win32": "del /q /s build\\* >nul 2>&1",
+    "prebuild:win32": "if exist build\\ del /q /s build\\* >nul 2>&1",
     "prebuild:default": "rm -rf build/*",
     "build": "tsc",
     "postbuild": "run-script-os",
