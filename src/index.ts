@@ -651,6 +651,7 @@ function parseInterlinesInfo(interlineData: InterlineData[]): InterlineInfo[] {
     const result: InterlineInfo[] = [];
     for (const ticket of interlineData) {
         const interlineTickets = parseInterlinesTicketInfo(ticket.fullList);
+        const [first, second] = interlineTickets;
         const lishi = extractLishi(ticket.all_lishi);
         result.push({
             lishi: lishi,
@@ -659,18 +660,18 @@ function parseInterlinesInfo(interlineData: InterlineData[]): InterlineInfo[] {
             middle_date: ticket.middle_date,
             arrive_date: ticket.arrive_date,
             arrive_time: ticket.arrive_time,
-            from_station_code: ticket.from_station_code,
-            from_station_name: ticket.from_station_name,
-            middle_station_code: ticket.middle_station_code,
-            middle_station_name: ticket.middle_station_name,
-            end_station_code: ticket.end_station_code,
-            end_station_name: ticket.end_station_name,
-            start_train_code: interlineTickets[0].start_train_code,
+            from_station_code: first.from_station_telecode,
+            from_station_name: first.from_station,
+            middle_station_code: first.to_station_telecode,
+            middle_station_name: first.to_station,
+            end_station_code: second.to_station_telecode,
+            end_station_name: second.to_station,
+            start_train_code: first.start_train_code,
             first_train_no: ticket.first_train_no,
             second_train_no: ticket.second_train_no,
             train_count: ticket.train_count,
             ticketList: interlineTickets,
-            same_station: ticket.same_station == '0' ? true : false,
+            same_station: first.to_station_telecode === second.from_station_telecode,
             same_train: ticket.same_train == 'Y' ? true : false,
             wait_time: ticket.wait_time,
         });
@@ -683,7 +684,10 @@ function formatInterlinesInfo(interlinesInfo: InterlineInfo[]): string {
         '出发时间 -> 到达时间 | 出发车站 -> 中转车站 -> 到达车站 | 换乘标志 |换乘等待时间| 总历时\n\n';
     interlinesInfo.forEach((interlineInfo) => {
         result += `${interlineInfo.start_date} ${interlineInfo.start_time} -> ${interlineInfo.arrive_date} ${interlineInfo.arrive_time} | `;
-        result += `${interlineInfo.from_station_name} -> ${interlineInfo.middle_station_name} -> ${interlineInfo.end_station_name} | `;
+        const middle = interlineInfo.same_station
+            ? interlineInfo.middle_station_name
+            : `${interlineInfo.middle_station_name} -> ${interlineInfo.ticketList[1].from_station}`;
+        result += `${interlineInfo.from_station_name} -> ${middle} -> ${interlineInfo.end_station_name} | `;
         result += `${
             interlineInfo.same_train
                 ? '同车换乘'
@@ -1295,6 +1299,9 @@ registerTool(
             .describe(
                 '到达地的中文名或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）'
             ),
+        fromScope: stationScopeSchema.describe('出发地范围：auto 城市名查全城、站名或站码精确匹配；exact 指定站；city 全城。'),
+        toScope: stationScopeSchema.describe('到达地范围：auto 城市名查全城、站名或站码精确匹配；exact 指定站；city 全城。'),
+        middleScope: stationScopeSchema.describe('中转范围：auto 按城市名或站点判断；exact 两段在指定站换乘；city 允许同城换站。'),
         middleStation: z
             .string()
             .optional()
@@ -1364,6 +1371,9 @@ registerTool(
         fromStation,
         toStation,
         middleStation,
+        fromScope,
+        toScope,
+        middleScope,
         showWZ,
         trainFilterFlags,
         earliestStartTime,
@@ -1384,26 +1394,19 @@ registerTool(
                 ],
             };
         }
-        const fromStationResult = parseStationCode(fromStation);
-        const toStationResult = parseStationCode(toStation);
-        const middleStationResult = parseStationCode(middleStation);
-        if (
-            fromStationResult === null ||
-            toStationResult === null ||
-            (middleStation !== '' && middleStationResult === null)
-        ) {
+        const from = resolveStation(fromStation, fromScope);
+        const to = resolveStation(toStation, toScope);
+        const middle = middleStation ? resolveStation(middleStation, middleScope) : null;
+        if (!from || !to || (middleStation && !middle)) {
             return {
                 content: [
                     {
                         type: 'text',
-                        text: `Error: Station not found. FromStationResult: ${fromStationResult}, ToStationResult: ${toStationResult}, MiddleStationResult: ${middleStationResult}`,
+                        text: 'Error: Departure, arrival or transfer station not found.',
                     },
                 ],
             };
         }
-        fromStation = fromStationResult;
-        toStation = toStationResult;
-        middleStation = middleStationResult ? middleStationResult : '';
         const queryUrl = `${API_BASE}${LCQUERY_PATH}`;
         const cookies = await getCookie();
         if (cookies == null || Object.entries(cookies).length === 0) {
@@ -1420,9 +1423,9 @@ registerTool(
         var interlineData: InterlineData[] = [];
         const queryParams = new URLSearchParams({
             train_date: date,
-            from_station_telecode: fromStation,
-            to_station_telecode: toStation,
-            middle_station: middleStation,
+            from_station_telecode: from.queryCode,
+            to_station_telecode: to.queryCode,
+            middle_station: middle?.queryCode ?? '',
             result_index: '0',
             can_query: 'Y',
             isShowWZ: showWZ ? 'Y' : 'N',
@@ -1458,14 +1461,23 @@ registerTool(
                     ],
                 };
             }
-            interlineData = interlineData.concat(queryResponse.data.middleList);
-            if (queryResponse.data.can_query == 'N') {
-                break;
+            const { middleList, can_query, result_index } = queryResponse.data;
+            if (!Array.isArray(middleList)) {
+                return { content: [{ type: 'text', text: 'Error: Invalid interline response.' }] };
             }
-            queryParams.set(
-                'result_index',
-                queryResponse.data.result_index.toString()
-            );
+            for (const ticket of middleList) {
+                const legs = ticket?.fullList;
+                if (!Array.isArray(legs) || legs.length !== 2) continue;
+                const [first, second] = legs;
+                if (!first?.to_station_telecode || !second?.from_station_telecode) continue;
+                if (!from.matches(first.from_station_telecode) || !to.matches(second.to_station_telecode)) continue;
+                if (middle && (!middle.matches(first.to_station_telecode) ||
+                    !middle.matches(second.from_station_telecode))) continue;
+                interlineData.push(ticket);
+            }
+            // 整页都被过滤时，只有游标前进才能继续查询。
+            if (can_query !== 'Y' || !(Number(result_index) > Number(queryParams.get('result_index')))) break;
+            queryParams.set('result_index', String(result_index));
         }
         // 请求和查询都没问题
         let interlineTicketsInfo: InterlineInfo[];

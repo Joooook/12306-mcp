@@ -114,6 +114,42 @@ test('direct: explicit city scope expands a representative station code', async 
     assert.deepEqual(stationWithSuffix.map(row => row.start_train_code), ['G2', 'G3', 'G4']);
 });
 
+test('transfer: check all four stations before limiting', async () => {
+    const wrongArrival = trip();
+    wrongArrival.fullList[0].to_station_telecode = 'NJH';
+    const wrongDeparture = trip();
+    wrongDeparture.fullList[1].from_station_telecode = 'NJH';
+    interlineRows = [
+        { fullList: [] }, trip('FTP'), trip('VNP', 'SHH'), wrongArrival, wrongDeparture, trip(),
+    ];
+    const rows = await call('get-interline-tickets', { middleStation: '南京南', limitedNum: 1 });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].same_station, true);
+    assert.deepEqual(rows[0].ticketList.map(t => [t.from_station_telecode, t.to_station_telecode]),
+        [['VNP', 'NKH'], ['NKH', 'AOH']]);
+});
+
+test('transfer: preserve both stations when city scope permits a change', async () => {
+    const cross = trip();
+    cross.fullList[1].from_station_telecode = 'NJH';
+    cross.fullList[1].from_station_name = '南京';
+    cross.same_station = '0';
+    interlineRows = [cross];
+    const name = 'get-interline-tickets';
+    assert.deepEqual(await call(name, { middleStation: '南京', middleScope: 'exact' }), []);
+    for (const options of [{}, { middleStation: '南京' }, { middleStation: 'NKH', middleScope: 'city' }]) {
+        const [row] = await call(name, options);
+        assert.equal(row.same_station, false);
+        assert.equal(row.ticketList[0].to_station, '南京南');
+        assert.equal(row.ticketList[1].from_station, '南京');
+    }
+    const text = await rpc('tools/call', { name, arguments: { ...args, format: 'text', middleStation: '南京' } });
+    assert.match(text.content[0].text, /北京南 -> 南京南 -> 南京 -> 上海虹桥 \| 换站换乘/);
+    interlineRows = [trip('FTP', 'SHH')];
+    const city = await call(name, { fromScope: 'city', toScope: 'city' });
+    assert.equal(city.length, 1);
+});
+
 test('transfer: total duration pads minutes and hours', async () => {
     interlineRows = [trip()];
     assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '03:40');
