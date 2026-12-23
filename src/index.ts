@@ -19,6 +19,7 @@ import axios from 'axios';
 import { z } from 'zod';
 import { differenceInCalendarDays, format, parse, subDays } from 'date-fns';
 import { toZonedTime } from 'date-fns-tz';
+import { toolError, toolNotice } from './errors.js';
 import {
     InterlineData,
     InterlineInfo,
@@ -511,7 +512,7 @@ function formatPrice(price: Price): string {
 
 function formatTicketsInfo(ticketsInfo: TicketInfo[]): string {
     if (ticketsInfo.length === 0) {
-        return '没有查询到相关车次信息';
+        return toolNotice('TICKETS_NOT_FOUND', '未查询到符合条件的列车余票。');
     }
     let result = '车次|出发站 -> 到达站|出发时间 -> 到达时间|历时\n';
     ticketsInfo.forEach((ticketInfo) => {
@@ -986,7 +987,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: Failed to get current date.',
+                        text: toolError('CURRENT_DATE_FAILED', '获取当前日期失败。'),
                     },
                 ],
             };
@@ -1003,7 +1004,7 @@ registerTool(
     async ({ city }) => {
         if (!Object.hasOwn(CITY_STATIONS, city)) {
             return {
-                content: [{ type: 'text', text: 'Error: City not found. ' }],
+                content: [{ type: 'text', text: toolError('CITY_NOT_FOUND', '未找到该城市。') }],
             };
         }
         return {
@@ -1028,7 +1029,7 @@ registerTool(
         let result: Record<string, object> = {};
         for (const city of citys.split('|')) {
             if (!Object.hasOwn(CITY_CODES, city)) {
-                result[city] = { error: '未检索到城市。' };
+                result[city] = { error: toolError('CITY_NOT_FOUND', '未找到该城市。') };
             } else {
                 result[city] = CITY_CODES[city];
             }
@@ -1056,7 +1057,7 @@ registerTool(
                 ? stationName.substring(0, stationName.length - 1)
                 : stationName;
             if (!Object.hasOwn(NAME_STATIONS, stationName)) {
-                result[stationName] = { error: '未检索到城市。' };
+                result[stationName] = { error: toolError('STATION_NOT_FOUND', '未找到该车站。') };
             } else {
                 result[stationName] = NAME_STATIONS[stationName];
             }
@@ -1078,7 +1079,7 @@ registerTool(
     async ({ stationTelecode }) => {
         if (!Object.hasOwn(STATIONS, stationTelecode)) {
             return {
-                content: [{ type: 'text', text: 'Error: Station not found. ' }],
+                content: [{ type: 'text', text: toolError('STATION_NOT_FOUND', '未找到该车站。') }],
             };
         }
         return {
@@ -1193,7 +1194,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: The date cannot be earlier than today.',
+                        text: toolError('DATE_INVALID', '查询日期不能早于今天。'),
                     },
                 ],
             };
@@ -1205,7 +1206,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: Departure or arrival station not found.',
+                        text: toolError('STATION_NOT_FOUND', '未找到出发站或到达站。'),
                     },
                 ],
             };
@@ -1223,7 +1224,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: get cookie failed. Check your network.',
+                        text: toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。'),
                     },
                 ],
             };
@@ -1236,7 +1237,7 @@ registerTool(
         if (queryResponse === null || queryResponse === undefined) {
             return {
                 content: [
-                    { type: 'text', text: 'Error: get tickets data failed. ' },
+                    { type: 'text', text: toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。') },
                 ],
             };
         }
@@ -1248,7 +1249,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: getPresaleHint(date) ?? 'Error: get tickets data failed. ',
+                        text: getPresaleHint(date) ?? toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。'),
                     },
                 ],
             };
@@ -1267,12 +1268,12 @@ registerTool(
                 showDetailedPrice
             );
         } catch (error) {
-            console.error('Error: parse tickets info failed. ', error);
+            console.error(toolError('TICKETS_PARSE_FAILED', '解析余票数据失败，请稍后重试。'), error);
             return {
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: parse tickets info failed. ',
+                        text: toolError('TICKET_PARSE_FAILED', '解析余票数据失败。'),
                     },
                 ],
             };
@@ -1415,6 +1416,7 @@ registerTool(
             .optional()
             .default(10)
             .describe('返回的中转余票数量限制，默认为10。'),
+        maxPages: z.number().int().min(1).max(10).optional().default(3).describe('中转查询最多读取页数，默认为3，最大为10。'),
         showDetailedPrice: z.boolean().optional().default(false).describe('是否在价格输出中包含铺位和折扣明细，默认为 false。'),
         format: z
             .string()
@@ -1441,6 +1443,7 @@ registerTool(
         sortFlag,
         sortReverse,
         limitedNum,
+        maxPages,
         showDetailedPrice,
         format,
     }) => {
@@ -1450,7 +1453,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: The date cannot be earlier than today.',
+                        text: toolError('DATE_INVALID', '查询日期不能早于今天。'),
                     },
                 ],
             };
@@ -1463,7 +1466,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: Departure, arrival or transfer station not found.',
+                        text: toolError('TRANSFER_STATION_NOT_FOUND', '未找到出发站、到达站或中转站。'),
                     },
                 ],
             };
@@ -1475,7 +1478,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: get cookie failed. Check your network.',
+                        text: toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。'),
                     },
                 ],
             };
@@ -1495,8 +1498,8 @@ registerTool(
             purpose_codes: '00', // 00: 成人票 0X: 学生票
             channel: 'E', // 没搞清楚什么用
         });
-        // shortcut: read at most three pages; with sortFlag the result only covers candidates read so far.
-        for (let page = 0; page < 3; page++) {
+        // shortcut: sortFlag orders only the candidates read within maxPages.
+        for (let page = 0; page < maxPages; page++) {
             const queryResponse =
                 await make12306Request<InterlineQueryResponse>(
                     queryUrl,
@@ -1512,7 +1515,7 @@ registerTool(
                     content: [
                         {
                             type: 'text',
-                            text: 'Error: request interline tickets data failed. ',
+                            text: toolError('INTERLINE_REQUEST_FAILED', '获取中转余票数据失败，请稍后重试。'),
                         },
                     ],
                 };
@@ -1537,9 +1540,11 @@ registerTool(
                         {
                             type: 'text',
                             text: getPresaleHint(date) ??
-                                (errorMessage
-                                    ? `很抱歉，未查到相关的列车余票。(${errorMessage})`
-                                    : '很抱歉，未查到相关的列车余票。'),
+                                (toolNotice(
+                                    'NO_INTERLINE_RESULTS',
+                                    '未查询到符合条件的中转方案。',
+                                    errorMessage
+                                )),
                         },
                     ],
                 };
@@ -1564,7 +1569,7 @@ registerTool(
                     content: [
                         {
                             type: 'text',
-                            text: `Error: parse tickets info failed. ${error}`,
+                            text: toolError('TICKET_PARSE_FAILED', '解析中转余票数据失败。', String(error)),
                         },
                     ],
                 };
@@ -1684,7 +1689,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: '很抱歉，未查询到对应车次。',
+                        text: toolNotice('TRAIN_NOT_FOUND', '未查询到对应车次。'),
                     },
                 ],
             };
@@ -1703,7 +1708,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: get cookie failed. Check your network.',
+                        text: toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。'),
                     },
                 ],
             };
@@ -1718,7 +1723,7 @@ registerTool(
                 content: [
                     {
                         type: 'text',
-                        text: 'Error: get train route stations failed. ',
+                        text: toolError('TRAIN_ROUTE_REQUEST_FAILED', '获取列车经停信息失败，请稍后重试。'),
                     },
                 ],
             };
@@ -1727,7 +1732,7 @@ registerTool(
         if (routeStationsData == null) {
             return {
                 content: [
-                    { type: 'text', text: '未查询到相关车次信息。' },
+                    { type: 'text', text: toolNotice('TRAIN_ROUTE_NOT_FOUND', '未查询到相关车次信息。') },
                 ],
             };
         }
@@ -1735,7 +1740,7 @@ registerTool(
             parseRouteStationsInfo(routeStationsData);
         if (routeStationsInfo.length == 0) {
             return {
-                content: [{ type: 'text', text: '未查询到相关车次信息。' }],
+                content: [{ type: 'text', text: toolNotice('TRAIN_ROUTE_NOT_FOUND', '未查询到相关车次信息。') }],
             };
         }
         var formatedResult;
@@ -1756,18 +1761,18 @@ registerTool(
 async function getStations(): Promise<Record<string, StationData>> {
     const html = await make12306Request<string>(WEB_URL);
     if (html == null) {
-        throw new Error('Error: get 12306 web page failed.');
+        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。'));
     }
     const match = html.match('.(/script/core/common/station_name.+?.js)');
     if (match == null) {
-        throw new Error('Error: get station name js file failed.');
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
     }
     const stationNameJSFilePath = match[0];
     const stationNameJS = await make12306Request<string>(
         new URL(stationNameJSFilePath, WEB_URL)
     );
     if (stationNameJS == null) {
-        throw new Error('Error: get station name js file failed.');
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
     }
     const rawData = stationNameJS.replace('var station_names =\'', '').replace('\';', '');
     const stationsData = parseStationsData(rawData);
@@ -1777,11 +1782,11 @@ async function getStations(): Promise<Record<string, StationData>> {
 async function getTicketQueryPath(): Promise<string> {
     const html = await make12306Request<string>(TICKETS_QUERY_INIT_URL, new URLSearchParams());
     if (html == null) {
-        throw new Error('Error: get 12306 web page failed.');
+        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。'));
     }
     const match = html.match(/ var CLeftTicketUrl = '(.+?)'/);
     if (match == null) {
-        throw new Error('Error: get station name js file failed.');
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
     }
     return match[1];
 }
@@ -1793,11 +1798,11 @@ async function getLCQueryPath(): Promise<string> {
         }
     );
     if (html == null) {
-        throw new Error('Error: get 12306 web page failed.');
+        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。'));
     }
     const match = html.match(/ var lc_search_url = '(.+?)'/);
     if (match == null) {
-        throw new Error('Error: get station name js file failed.');
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
     }
     return match[1];
 }

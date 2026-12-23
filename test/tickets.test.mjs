@@ -247,9 +247,17 @@ test('transfer: keeps reading pages until enough qualifying results', async () =
     };
     cursors.length = 0;
     try {
-        const rows = await call('get-interline-tickets', { fromStation: 'VNP', toStation: 'AOH', trainFilterFlags: 'G', limitedNum: 2 });
+        const rows = await call('get-interline-tickets', { fromStation: 'VNP', toStation: 'AOH', trainFilterFlags: 'G', limitedNum: 2, maxPages: 3 });
         assert.deepEqual(cursors, [0, 10, 20]);
         assert.equal(rows.length, 2);
+        cursors.length = 0;
+        const onePageRows = await call('get-interline-tickets', { fromStation: 'VNP', toStation: 'AOH', trainFilterFlags: 'G', limitedNum: 2, maxPages: 1 });
+        assert.deepEqual(cursors, [0]);
+        assert.equal(onePageRows.length, 0);
+        await assert.rejects(
+            call('get-interline-tickets', { maxPages: 11 }),
+            /maxPages/
+        );
     } finally {
         interlinePages = null;
         cursors.length = 0;
@@ -347,7 +355,7 @@ test('transfer: rejects a failed page and keeps results from earlier pages', asy
             name: 'get-interline-tickets',
             arguments: { ...args, date: today },
         });
-        assert.equal(result.content[0].text, '很抱歉，未查到相关的列车余票。(中转查询失败，请稍后重试)');
+        assert.equal(result.content[0].text, '[提示 NO_INTERLINE_RESULTS] 未查询到符合条件的中转方案。（上游信息：中转查询失败，请稍后重试）');
 
         for (const laterPage of [failedPage, null]) {
             interlinePages = {
