@@ -666,7 +666,7 @@ function parseInterlinesInfo(interlineData: InterlineData[]): InterlineInfo[] {
     for (const ticket of interlineData) {
         const interlineTickets = parseInterlinesTicketInfo(ticket);
         const [first, second] = interlineTickets;
-        const lishi = extractLishi(ticket.all_lishi);
+        const lishi = extractLishi(ticket.all_lishi, ticket.all_lishi_minutes);
         result.push({
             lishi: lishi,
             start_time: ticket.start_time,
@@ -738,10 +738,16 @@ function parseStationsData(rawData: string): Record<string, StationData> {
 }
 /**
  * 格式化历时数据为hh:mm，为比较历时做准备。
- * @param all_lishi interlineTicket中的历时数据， 形如：H小时M分钟或M分钟
- * @returns 和普通余票数据中的lishi字段一样的hh:mm格式的历时
+ * @param all_lishi 分钟数无效时使用的历时文本，形如 H小时M分钟 或 M分钟
+ * @param minutes 12306 返回的总历时分钟数
+ * @returns 和普通余票数据中的 lishi 字段一样的 hh:mm 格式的历时
  */
-function extractLishi(all_lishi: string): string {
+function extractLishi(all_lishi: string, minutes: number): string {
+    if (Number.isSafeInteger(minutes) && minutes >= 0) {
+        const hours = Math.floor(minutes / 60);
+        return `${String(hours).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+    }
+
     const match = all_lishi.match(/(?:(\d+)小时)?(\d+?)分钟/);
     if (!match) {
         throw new Error('extractLishi失败，没有匹配到关键词');
@@ -1302,6 +1308,7 @@ interface InterlineQueryResponse extends QueryResponse {
     data:
         | {
               flag: boolean;
+              message?: string;
               result_index: number;
               middleStationList: string[];
               can_query: string;
@@ -1491,6 +1498,9 @@ registerTool(
                 );
             // 处理请求错误
             if (queryResponse === null || queryResponse === undefined) {
+                if (interlineTicketsInfo.length > 0) {
+                    break;
+                }
                 return {
                     content: [
                         {
@@ -1501,26 +1511,33 @@ registerTool(
                 };
             }
             // 请求成功，但查询有误
+            const data = queryResponse.data;
             if (
-                typeof queryResponse.data === 'string' ||
-                !Array.isArray(queryResponse.data?.middleList)
+                typeof data === 'string' ||
+                data?.flag === false ||
+                !Array.isArray(data?.middleList)
             ) {
                 if (interlineTicketsInfo.length > 0) {
                     break;
                 }
+                const pageMessage =
+                    typeof data !== 'string' && typeof data?.message === 'string'
+                        ? data.message.trim()
+                        : '';
+                const errorMessage = pageMessage || queryResponse.errorMsg;
                 return {
                     content: [
                         {
                             type: 'text',
                             text: getPresaleHint(date) ??
-                                (queryResponse.errorMsg
-                                    ? `很抱歉，未查到相关的列车余票。(${queryResponse.errorMsg})`
+                                (errorMessage
+                                    ? `很抱歉，未查到相关的列车余票。(${errorMessage})`
                                     : '很抱歉，未查到相关的列车余票。'),
                         },
                     ],
                 };
             }
-            const { middleList, can_query, result_index } = queryResponse.data;
+            const { middleList, can_query, result_index } = data;
             const matched: InterlineData[] = [];
             for (const ticket of middleList) {
                 const legs = ticket?.fullList;

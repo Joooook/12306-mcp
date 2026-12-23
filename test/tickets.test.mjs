@@ -62,6 +62,7 @@ mock.method(axios, 'get', async value => {
         case '/lcquery/queryG':
             const cursor = Number(url.searchParams.get('result_index'));
             cursors.push(cursor);
+            if (interlinePages?.[cursor] === null) return { data: null };
             return { data: { data: interlinePages?.[cursor] ?? { flag: true, can_query: 'N', result_index: cursor, middleList: interlineRows } } };
         default: assert.fail(`Unexpected request: ${url.pathname}`);
     }
@@ -272,13 +273,45 @@ test('transfer: total duration pads minutes and hours', async () => {
     interlineRows = [trip()];
     assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '03:40');
     const short = trip();
-    short.all_lishi = '5小时5分钟';
+    short.all_lishi = '历时未知';
     short.all_lishi_minutes = 305;
     short.arrive_time = '00:55';
     short.fullList[1].arrive_time = '00:55';
     short.fullList[1].lishi = '01:25';
     interlineRows = [short];
     assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '05:05');
-    interlineRows = [{ ...short, all_lishi: '5分钟', all_lishi_minutes: 5 }];
+    interlineRows = [{ ...short, all_lishi: '5分钟', all_lishi_minutes: undefined }];
     assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '00:05');
+});
+
+test('transfer: rejects a failed page and keeps results from earlier pages', async () => {
+    const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
+    const failedPage = {
+        flag: false,
+        message: '中转查询失败，请稍后重试',
+        middleList: [trip()],
+    };
+
+    try {
+        interlinePages = { 0: failedPage };
+        const result = await rpc('tools/call', {
+            name: 'get-interline-tickets',
+            arguments: { ...args, date: today },
+        });
+        assert.equal(result.content[0].text, '很抱歉，未查到相关的列车余票。(中转查询失败，请稍后重试)');
+
+        for (const laterPage of [failedPage, null]) {
+            interlinePages = {
+                0: { flag: true, can_query: 'Y', result_index: 10, middleList: [trip()] },
+                10: laterPage,
+            };
+            cursors.length = 0;
+            const rows = await call('get-interline-tickets', { limitedNum: 2 });
+            assert.deepEqual(cursors, [0, 10]);
+            assert.equal(rows.length, 1);
+        }
+    } finally {
+        interlinePages = null;
+        cursors.length = 0;
+    }
 });
