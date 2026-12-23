@@ -166,6 +166,8 @@ export interface Price {
     short: string;
     seat_type_code: string;
     num: string | null;
+    /** 规范化的库存状态；候补仅表示上游明确返回候补。 */
+    status: 'available' | 'sold_out' | 'houbu' | 'unknown';
     price: number;
     details?: { code: string; name: string; price?: number; discount?: number }[];
 }

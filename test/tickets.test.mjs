@@ -120,11 +120,11 @@ test('ticket formats ignore case and CSV keeps the prices in one column', async 
 });
 
 test('direct and transfer: preferred seat inventory, exact standing marker and discount details', async () => {
-    const [directResult] = await call('get-tickets');
+    const [directResult] = await call('get-tickets', { showDetailedPrice: true });
     const row = trip();
     Object.assign(row.fullList[0], pricedSeats, { yp_info: pricedSeats.priceCodes });
     interlineRows = [row];
-    const [transferResult] = await call('get-interline-tickets', { middleStation: 'NKH', limitedNum: 1 });
+    const [transferResult] = await call('get-interline-tickets', { middleStation: 'NKH', limitedNum: 1, showDetailedPrice: true });
     for (const prices of [directResult.prices, transferResult.ticketList[0].prices]) {
         assert.ok(prices.every(p => !('discount' in p) && !('discounts' in p) && !('berth_prices' in p)));
         assert.deepEqual(prices.map(p => [p.seat_type_code, p.num, p.price, p.details]), [
@@ -157,6 +157,55 @@ test('direct and transfer: preferred seat inventory, exact standing marker and d
         const result = await rpc('tools/call', { name: 'get-tickets', arguments: { ...args, format } });
         assert.ok(!result.isError, JSON.stringify(result));
         assert.match(result.content[0].text, /一人软包: 余票未知/);
+    }
+});
+
+test('stock status distinguishes sold out, unknown and explicit waitlist across formats', async () => {
+    const row = direct('G5', 'VNP', 'AOH', {
+        ...pricedSeats,
+        houbu_train_flag: '1', houbu_seat_limit: '1',
+        yp_info_new: 'O012340001M010000001D020000001P0100000016020000001',
+        ze_num: '无', zy_num: '0', gg_num: '--', tz_num: '', gr_num: '候补',
+    });
+    allRows.splice(0, allRows.length, row);
+    const [json] = await call('get-tickets');
+    assert.deepEqual(json.prices.map(p => [p.seat_type_code, p.num, p.status]), [
+        ['O', '无', 'sold_out'], ['M', '0', 'sold_out'], ['D', '--', 'unknown'],
+        ['P', null, 'unknown'], ['6', '候补', 'houbu'],
+    ]);
+    for (const format of ['text', 'csv']) {
+        const result = await rpc('tools/call', { name: 'get-tickets', arguments: { ...args, format } });
+        assert.match(result.content[0].text, /二等座: 无票/);
+        assert.match(result.content[0].text, /优选一等座: 余票未知/);
+        assert.match(result.content[0].text, /特等座: 余票未知/);
+        assert.match(result.content[0].text, /高级软卧: 候补/);
+    }
+    allRows.splice(0, allRows.length, ...[
+        direct('G1', 'FTP'), direct('G2', 'VNP', 'AOH', { ...pricedSeats, yp_info_new: pricedSeats.priceCodes }),
+        direct('G3', 'VNP', 'AOH', { start_time: '23:50', arrive_time: '00:10', lishi: '00:20' }),
+        direct('G4', 'VNP', 'SHH'),
+    ]);
+});
+
+test('detailed price defaults off and is shown in JSON, text and CSV when requested', async () => {
+    const [defaultJson] = await call('get-tickets');
+    assert.ok(defaultJson.prices.every(price => !('details' in price)));
+    const [detailedJson] = await call('get-tickets', { showDetailedPrice: true });
+    assert.ok(detailedJson.prices.some(price => price.details?.length));
+
+    const [defaultTransfer] = await call('get-interline-tickets', { middleStation: 'NKH', limitedNum: 1 });
+    assert.ok(defaultTransfer.ticketList.every(leg => leg.prices.every(price => !('details' in price))));
+    const [detailedTransfer] = await call('get-interline-tickets', { middleStation: 'NKH', limitedNum: 1, showDetailedPrice: true });
+    assert.ok(detailedTransfer.ticketList.some(leg => leg.prices.some(price => price.details?.length)));
+
+    for (const [name, options] of [['get-tickets', {}], ['get-interline-tickets', { middleStation: 'NKH', limitedNum: 1 }]]) {
+        const formats = name === 'get-tickets' ? ['text', 'csv'] : ['text'];
+        for (const format of formats) {
+            const base = await rpc('tools/call', { name, arguments: { ...args, ...options, format } });
+            const detailed = await rpc('tools/call', { name, arguments: { ...args, ...options, format, showDetailedPrice: true } });
+            assert.doesNotMatch(base.content[0].text, /下铺|中铺|上铺/);
+            assert.match(detailed.content[0].text, /下铺|中铺|上铺/);
+        }
     }
 });
 

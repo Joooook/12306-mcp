@@ -438,7 +438,8 @@ function parseTicketsData(rawData: string[]): TicketData[] {
 function parseTicketsInfo(
     ticketsData: TicketData[],
     map: Record<string, string>,
-    date: string
+    date: string,
+    showDetailedPrice: boolean
 ): TicketInfo[] {
     const result: TicketInfo[] = [];
     for (const ticket of ticketsData) {
@@ -446,7 +447,8 @@ function parseTicketsInfo(
             ticket.yp_info_new,
             ticket.seat_discount_info,
             ticket.bed_level_info,
-            ticket
+            ticket,
+            showDetailedPrice
         );
         const dw_flag = extractDWFlags(ticket.dw_flag);
         const startHours = parseInt(ticket.start_time.split(':')[0]);
@@ -479,40 +481,32 @@ function parseTicketsInfo(
     return result;
 }
 
-/**
- * 格式化票量信息，提供语义化描述
- * @param num 票量数字、状态字符串或 null（余票未知）
- * @returns 格式化后的票量描述
- */
-function formatTicketStatus(num: string | null): string {
-    if (num === null) {
-        return '余票未知';
-    }
+function getTicketStatus(num: string | null): Price['status'] {
+    if (num === null || num === '--' || num === '') return 'unknown';
+    if (num === '候补') return 'houbu';
+    if (/^\d+$/.test(num)) return Number(num) > 0 ? 'available' : 'sold_out';
+    if (num === '有' || num === '充足') return 'available';
+    if (num === '无') return 'sold_out';
+    return 'unknown';
+}
 
-    // 检查是否为纯数字
-    if (num.match(/^\d+$/)) {
-        const count = parseInt(num);
-        if (count === 0) {
-            return '无票';
-        } else {
-            return `剩余${count}张票`;
-        }
-    }
+function formatTicketStatus(price: Price): string {
+    if (price.status === 'unknown') return '余票未知';
+    if (price.status === 'houbu') return '候补';
+    if (price.status === 'sold_out') return '无票';
+    return /^\d+$/.test(price.num ?? '')
+        ? `剩余${price.num}张票`
+        : '有票';
+}
 
-    // 处理特殊状态字符串
-    switch (num) {
-        case '有':
-        case '充足':
-            return '有票';
-        case '无':
-        case '--':
-        case '':
-            return '无票';
-        case '候补':
-            return '无票需候补';
-        default:
-            return `${num}票`;
-    }
+function formatPrice(price: Price): string {
+    const base = price.price + '元';
+    if (!price.details?.length) return base;
+    const details = price.details.map(detail => {
+        const discount = detail.discount === undefined ? '' : ', ' + detail.discount + '折';
+        return detail.name + ': ' + (detail.price ?? price.price) + '元' + discount;
+    });
+    return base + ' (' + details.join('; ') + ')';
 }
 
 function formatTicketsInfo(ticketsInfo: TicketInfo[]): string {
@@ -524,8 +518,8 @@ function formatTicketsInfo(ticketsInfo: TicketInfo[]): string {
         let infoStr = '';
         infoStr += `${ticketInfo.start_train_code} ${ticketInfo.from_station}(telecode:${ticketInfo.from_station_telecode}) -> ${ticketInfo.to_station}(telecode:${ticketInfo.to_station_telecode}) ${ticketInfo.start_time} -> ${ticketInfo.arrive_time} 历时：${ticketInfo.lishi}`;
         ticketInfo.prices.forEach((price) => {
-            const ticketStatus = formatTicketStatus(price.num);
-            infoStr += `\n- ${price.seat_name}: ${ticketStatus} ${price.price}元`;
+            const ticketStatus = formatTicketStatus(price);
+            infoStr += `\n- ${price.seat_name}: ${ticketStatus} ${formatPrice(price)}`;
         });
         result += `${infoStr}\n`;
     });
@@ -540,7 +534,7 @@ function formatTicketsInfoCSV(ticketsInfo: TicketInfo[]): string {
     const rows = ['车次,出发站,到达站,出发时间,到达时间,历时,票价,特色标签'];
     for (const ticket of ticketsInfo) {
         const prices = ticket.prices.map((price) =>
-            `${price.seat_name}: ${formatTicketStatus(price.num)}${price.price}元`
+            `${price.seat_name}: ${formatTicketStatus(price)}${formatPrice(price)}`
         );
         rows.push([
             ticket.start_train_code,
@@ -627,7 +621,7 @@ function filterTicketsInfo<T extends TicketInfo | InterlineInfo>(
     return result.slice(0, limitedNum);
 }
 
-function parseInterlinesTicketInfo(ticket: InterlineData) {
+function parseInterlinesTicketInfo(ticket: InterlineData, showDetailedPrice: boolean) {
     const result: TicketInfo[] = [];
     const first = ticket.fullList[0];
     const [hours, minutes] = first.start_time.split(':').map(Number);
@@ -640,7 +634,8 @@ function parseInterlinesTicketInfo(ticket: InterlineData) {
             interlineTicketData.yp_info,
             interlineTicketData.seat_discount_info,
             interlineTicketData.bed_level_info,
-            interlineTicketData
+            interlineTicketData,
+            showDetailedPrice
         );
         result.push({
             train_no: interlineTicketData.train_no,
@@ -661,10 +656,10 @@ function parseInterlinesTicketInfo(ticket: InterlineData) {
     return result;
 }
 
-function parseInterlinesInfo(interlineData: InterlineData[]): InterlineInfo[] {
+function parseInterlinesInfo(interlineData: InterlineData[], showDetailedPrice: boolean): InterlineInfo[] {
     const result: InterlineInfo[] = [];
     for (const ticket of interlineData) {
-        const interlineTickets = parseInterlinesTicketInfo(ticket);
+        const interlineTickets = parseInterlinesTicketInfo(ticket, showDetailedPrice);
         const [first, second] = interlineTickets;
         const lishi = extractLishi(ticket.all_lishi, ticket.all_lishi_minutes);
         result.push({
@@ -759,7 +754,8 @@ function extractPrices(
     yp_info: string,
     seat_discount_info: string,
     bed_level_info: string,
-    ticketData: TicketData | InterlineTicketData
+    ticketData: TicketData | InterlineTicketData,
+    showDetailedPrice: boolean
 ): Price[] {
     const PRICE_STR_LENGTH = 10;
     const DISCOUNT_STR_LENGTH = 5;
@@ -767,16 +763,18 @@ function extractPrices(
     const prices: Price[] = [];
     const discounts: Record<string, number> = {};
     const berthPrices: Record<string, number> = {};
-    for (let i = 0; i < (bed_level_info?.length ?? 0); i += BED_STR_LENGTH) {
-        const part = bed_level_info.slice(i, i + BED_STR_LENGTH);
-        if (/^..\d{5}$/.test(part)) {
-            berthPrices[part.slice(0, 2)] = Number(part.slice(2)) / 10;
+    if (showDetailedPrice) {
+        for (let i = 0; i < (bed_level_info?.length ?? 0); i += BED_STR_LENGTH) {
+            const part = bed_level_info.slice(i, i + BED_STR_LENGTH);
+            if (/^..\d{5}$/.test(part)) {
+                berthPrices[part.slice(0, 2)] = Number(part.slice(2)) / 10;
+            }
         }
-    }
-    for (let i = 0; i < (seat_discount_info?.length ?? 0); i += DISCOUNT_STR_LENGTH) {
-        const part = seat_discount_info.slice(i, i + DISCOUNT_STR_LENGTH);
-        if (/^..\d{3}$/.test(part)) {
-            discounts[part.slice(0, 2)] = Number(part.slice(2)) / 10;
+        for (let i = 0; i < (seat_discount_info?.length ?? 0); i += DISCOUNT_STR_LENGTH) {
+            const part = seat_discount_info.slice(i, i + DISCOUNT_STR_LENGTH);
+            if (/^..\d{3}$/.test(part)) {
+                discounts[part.slice(0, 2)] = Number(part.slice(2)) / 10;
+            }
         }
     }
 
@@ -789,6 +787,17 @@ function extractPrices(
             : `未知席别（${code}）`;
         const stockField = SEAT_STOCK_FIELDS[code];
         const price = Number(part.slice(1, 6)) / 10;
+        const num = stockField ? ticketData[stockField] || null : null;
+        const item: Price = {
+            seat_name: seatName,
+            short: stockField?.slice(0, -4) ?? 'qt',
+            seat_type_code: code,
+            num,
+            status: getTicketStatus(num),
+            price,
+        };
+        prices.push(item);
+        if (!showDetailedPrice) continue;
         const detailKeys = new Set([
             ...Object.keys(berthPrices).filter(key => key[0] === code && Object.hasOwn(SEAT_NAMES, key)),
             ...Object.keys(discounts).filter(key => key[0] === code && discounts[key] !== 10),
@@ -799,14 +808,7 @@ function extractPrices(
             ...(berthPrices[key] !== undefined && { price: berthPrices[key] }),
             ...(discounts[key] !== undefined && discounts[key] !== 10 && { discount: discounts[key] }),
         }));
-        prices.push({
-            seat_name: seatName,
-            short: stockField?.slice(0, -4) ?? 'qt',
-            seat_type_code: code,
-            num: stockField ? ticketData[stockField] || null : null,
-            price,
-            ...(detailItems.length && { details: detailItems }),
-        });
+        if (detailItems.length) item.details = detailItems;
     }
     return prices;
 }
@@ -1159,6 +1161,7 @@ registerTool(
             .optional()
             .default(0)
             .describe('返回的余票数量限制，默认为0，即不限制。'),
+        showDetailedPrice: z.boolean().optional().default(false).describe('是否在价格输出中包含铺位和折扣明细，默认为 false。'),
         format: z
             .string()
             .toLowerCase()
@@ -1181,6 +1184,7 @@ registerTool(
         sortFlag,
         sortReverse,
         limitedNum,
+        showDetailedPrice,
         format,
     }) => {
         // 检查日期是否早于当前日期
@@ -1259,7 +1263,8 @@ registerTool(
             ticketsInfo = parseTicketsInfo(
                 ticketsData,
                 queryResponse.data.map,
-                date
+                date,
+                showDetailedPrice
             );
         } catch (error) {
             console.error('Error: parse tickets info failed. ', error);
@@ -1410,6 +1415,7 @@ registerTool(
             .optional()
             .default(10)
             .describe('返回的中转余票数量限制，默认为10。'),
+        showDetailedPrice: z.boolean().optional().default(false).describe('是否在价格输出中包含铺位和折扣明细，默认为 false。'),
         format: z
             .string()
             .toLowerCase()
@@ -1435,6 +1441,7 @@ registerTool(
         sortFlag,
         sortReverse,
         limitedNum,
+        showDetailedPrice,
         format,
     }) => {
         // 检查日期是否早于当前日期
@@ -1551,7 +1558,7 @@ registerTool(
             }
             let pageTickets: InterlineInfo[];
             try {
-                pageTickets = parseInterlinesInfo(matched);
+                pageTickets = parseInterlinesInfo(matched, showDetailedPrice);
             } catch (error) {
                 return {
                     content: [
