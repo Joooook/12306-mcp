@@ -126,6 +126,13 @@ docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0
 
 中转查询的 `middleScope` 同样支持 `auto`、`exact`、`city`。指定 `南京南` 时，两段都必须在南京南换乘；指定 `南京` 时，允许南京南下车、南京站上车。不指定 `middleStation` 则不限中转站。
 
+### 查询参数补充
+
+- `showDetailedPrice`：直达和中转查询都支持，默认为 `false`。设为 `true` 时，价格中附带铺位价格和折扣明细。
+- `maxPages`：仅用于中转查询，默认为 `3`，取值范围为 `1-10`，控制最多读取的上游分页数。
+- `limitedNum`：控制返回数量；直达查询默认不限制，中转查询默认为 `10`。
+- `earliestStartTime` / `latestStartTime`：按小时筛选出发时间，范围为 `0-24`，上限不包含在结果中。
+
 ## <div align="center">📚Documentation</div>
 
 - [服务原理详解](./docs/principle.md)  12306-MCP服务的工作原理

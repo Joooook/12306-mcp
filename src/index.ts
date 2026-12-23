@@ -36,6 +36,7 @@ import {
 } from './types.js';
 
 const VERSION = '0.3.11';
+const REQUEST_TIMEOUT_MS = 15000;
 const API_BASE = 'https://kyfw.12306.cn';
 const SEARCH_API_BASE = 'https://search.12306.cn';
 const WEB_URL = 'https://www.12306.cn/index/';
@@ -101,23 +102,6 @@ const NAME_STATIONS: Record<
     }
     return result;
 })(); //以车站名为键的Station记录
-
-const SEAT_SHORT_TYPES = {
-    swz: '商务座',
-    tz: '特等座',
-    zy: '一等座',
-    ze: '二等座',
-    gr: '高软卧',
-    srrb: '动卧',
-    rw: '软卧',
-    yw: '硬卧',
-    rz: '软座',
-    yz: '硬座',
-    wz: '无座',
-    qt: '其他',
-    gg: '优选一等座',
-    yb: '',
-};
 
 const SEAT_NAMES: Record<string, string> = {
     A: '高级动卧',
@@ -317,7 +301,9 @@ function formatCookies(cookies: Record<string, string>): string {
 async function getCookie() {
     const url = `${API_BASE}/otn/leftTicket/init`;
     try {
-        const response = await fetch(url);
+        const response = await fetch(url, {
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
         const setCookieHeader = response.headers.getSetCookie();
         if (setCookieHeader) {
             return parseCookies(setCookieHeader);
@@ -334,13 +320,15 @@ function parseStationCode(station: string): string | null {
     const regex = /^[A-Z]+$/;
     if (regex.test(station) && Object.hasOwn(STATIONS, station)) {
         return station;
-    } else {
-        station = station.endsWith('站')
-            ? station.substring(0, station.length - 1)
-            : station;
-        if (Object.hasOwn(NAME_STATIONS, station)) {
-            return NAME_STATIONS[station].station_code;
-        }
+    }
+    if (Object.hasOwn(NAME_STATIONS, station)) {
+        return NAME_STATIONS[station].station_code;
+    }
+    const normalizedName = station.endsWith('站')
+        ? station.substring(0, station.length - 1)
+        : station;
+    if (Object.hasOwn(NAME_STATIONS, normalizedName)) {
+        return NAME_STATIONS[normalizedName].station_code;
     }
     return null;
 }
@@ -353,13 +341,14 @@ function resolveStation(
     scope: StationScope
 ): { queryCode: string; matches: (actual: string) => boolean } | null {
     const code = parseStationCode(station);
-    const name = station.endsWith('站')
+    const hasStationSuffix = station.endsWith('站');
+    const name = hasStationSuffix
         ? station.substring(0, station.length - 1)
         : station;
     const isCityName = Object.hasOwn(CITY_STATIONS, name);
     const city =
         scope === 'auto'
-            ? isCityName
+            ? isCityName && !hasStationSuffix
                 ? name
                 : undefined
             : scope === 'city'
@@ -512,7 +501,7 @@ function formatPrice(price: Price): string {
 
 function formatTicketsInfo(ticketsInfo: TicketInfo[]): string {
     if (ticketsInfo.length === 0) {
-        return toolNotice('TICKETS_NOT_FOUND', '未查询到符合条件的列车余票。');
+        return toolNotice('TICKETS_NOT_FOUND', '未查询到符合条件的列车余票。').content[0].text;
     }
     let result = '车次|出发站 -> 到达站|出发时间 -> 到达时间|历时\n';
     ticketsInfo.forEach((ticketInfo) => {
@@ -690,6 +679,9 @@ function parseInterlinesInfo(interlineData: InterlineData[], showDetailedPrice: 
 }
 
 function formatInterlinesInfo(interlinesInfo: InterlineInfo[]): string {
+    if (interlinesInfo.length === 0) {
+        return toolNotice('INTERLINE_NOT_FOUND', '未查询到符合条件的中转方案。').content[0].text;
+    }
     let result =
         '出发时间 -> 到达时间 | 出发车站 -> 中转车站 -> 到达车站 | 换乘标志 |换乘等待时间| 总历时\n\n';
     interlinesInfo.forEach((interlineInfo) => {
@@ -869,6 +861,7 @@ async function make12306Request<T>(
     try {
         const response = await axios.get(url + '?' + scheme.toString(), {
             headers: headers,
+            timeout: REQUEST_TIMEOUT_MS,
         });
         return (await response.data) as T;
     } catch (error) {
@@ -983,14 +976,7 @@ registerTool(
             };
         } catch (error) {
             console.error('Error getting current date:', error);
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('CURRENT_DATE_FAILED', '获取当前日期失败。'),
-                    },
-                ],
-            };
+            return toolError('CURRENT_DATE_FAILED', '获取当前日期失败。');
         }
     }
 );
@@ -1003,9 +989,7 @@ registerTool(
     },
     async ({ city }) => {
         if (!Object.hasOwn(CITY_STATIONS, city)) {
-            return {
-                content: [{ type: 'text', text: toolError('CITY_NOT_FOUND', '未找到该城市。') }],
-            };
+            return toolError('CITY_NOT_FOUND', '未找到该城市。');
         }
         return {
             content: [
@@ -1029,7 +1013,7 @@ registerTool(
         let result: Record<string, object> = {};
         for (const city of citys.split('|')) {
             if (!Object.hasOwn(CITY_CODES, city)) {
-                result[city] = { error: toolError('CITY_NOT_FOUND', '未找到该城市。') };
+                result[city] = { error: toolError('CITY_NOT_FOUND', '未找到该城市。').content[0].text };
             } else {
                 result[city] = CITY_CODES[city];
             }
@@ -1057,7 +1041,7 @@ registerTool(
                 ? stationName.substring(0, stationName.length - 1)
                 : stationName;
             if (!Object.hasOwn(NAME_STATIONS, stationName)) {
-                result[stationName] = { error: toolError('STATION_NOT_FOUND', '未找到该车站。') };
+                result[stationName] = { error: toolError('STATION_NOT_FOUND', '未找到该车站。').content[0].text };
             } else {
                 result[stationName] = NAME_STATIONS[stationName];
             }
@@ -1078,9 +1062,7 @@ registerTool(
     },
     async ({ stationTelecode }) => {
         if (!Object.hasOwn(STATIONS, stationTelecode)) {
-            return {
-                content: [{ type: 'text', text: toolError('STATION_NOT_FOUND', '未找到该车站。') }],
-            };
+            return toolError('STATION_NOT_FOUND', '未找到该车站。');
         }
         return {
             content: [
@@ -1190,26 +1172,12 @@ registerTool(
     }) => {
         // 检查日期是否早于当前日期
         if (!checkDate(date)) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('DATE_INVALID', '查询日期不能早于今天。'),
-                    },
-                ],
-            };
+            return toolError('DATE_INVALID', '查询日期不能早于今天。');
         }
         const from = resolveStation(fromStation, fromScope);
         const to = resolveStation(toStation, toScope);
         if (from === null || to === null) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('STATION_NOT_FOUND', '未找到出发站或到达站。'),
-                    },
-                ],
-            };
+            return toolError('STATION_NOT_FOUND', '未找到出发站或到达站。');
         }
         const queryParams = new URLSearchParams({
             'leftTicketDTO.train_date': date,
@@ -1220,14 +1188,7 @@ registerTool(
         const queryUrl = `${API_BASE}/otn/${TICKETS_QUERY_PATH}`;
         const cookies = await getCookie();
         if (cookies == null || Object.entries(cookies).length === 0) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。'),
-                    },
-                ],
-            };
+            return toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
         }
         const queryResponse = await make12306Request<LeftTicketsQueryResponse>(
             queryUrl,
@@ -1235,24 +1196,16 @@ registerTool(
             { Cookie: formatCookies(cookies) }
         );
         if (queryResponse === null || queryResponse === undefined) {
-            return {
-                content: [
-                    { type: 'text', text: toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。') },
-                ],
-            };
+            return toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。');
         }
         if (
             !Array.isArray(queryResponse.data?.result) ||
             (queryResponse.data.result.length > 0 && !queryResponse.data.map)
         ) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: getPresaleHint(date) ?? toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。'),
-                    },
-                ],
-            };
+            const hint = getPresaleHint(date);
+            return hint
+                ? toolNotice('PRESALE_HINT', hint)
+                : toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。');
         }
         const ticketsData = parseTicketsData(queryResponse.data.result).filter(
             (ticket) =>
@@ -1268,15 +1221,11 @@ registerTool(
                 showDetailedPrice
             );
         } catch (error) {
-            console.error(toolError('TICKETS_PARSE_FAILED', '解析余票数据失败，请稍后重试。'), error);
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('TICKET_PARSE_FAILED', '解析余票数据失败。'),
-                    },
-                ],
-            };
+            console.error(
+                toolError('TICKETS_PARSE_FAILED', '解析余票数据失败，请稍后重试。').content[0].text,
+                error
+            );
+            return toolError('TICKET_PARSE_FAILED', '解析余票数据失败。');
         }
         const filteredTicketsInfo = filterTicketsInfo<TicketInfo>(
             ticketsInfo,
@@ -1449,39 +1398,18 @@ registerTool(
     }) => {
         // 检查日期是否早于当前日期
         if (!checkDate(date)) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('DATE_INVALID', '查询日期不能早于今天。'),
-                    },
-                ],
-            };
+            return toolError('DATE_INVALID', '查询日期不能早于今天。');
         }
         const from = resolveStation(fromStation, fromScope);
         const to = resolveStation(toStation, toScope);
         const middle = middleStation ? resolveStation(middleStation, middleScope) : null;
         if (!from || !to || (middleStation && !middle)) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('TRANSFER_STATION_NOT_FOUND', '未找到出发站、到达站或中转站。'),
-                    },
-                ],
-            };
+            return toolError('TRANSFER_STATION_NOT_FOUND', '未找到出发站、到达站或中转站。');
         }
         const queryUrl = `${API_BASE}${LCQUERY_PATH}`;
         const cookies = await getCookie();
         if (cookies == null || Object.entries(cookies).length === 0) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。'),
-                    },
-                ],
-            };
+            return toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
         }
 
         const interlineTicketsInfo: InterlineInfo[] = [];
@@ -1511,14 +1439,7 @@ registerTool(
                 if (interlineTicketsInfo.length > 0) {
                     break;
                 }
-                return {
-                    content: [
-                        {
-                            type: 'text',
-                            text: toolError('INTERLINE_REQUEST_FAILED', '获取中转余票数据失败，请稍后重试。'),
-                        },
-                    ],
-                };
+                return toolError('INTERLINE_REQUEST_FAILED', '获取中转余票数据失败，请稍后重试。');
             }
             // 请求成功，但查询有误
             const data = queryResponse.data;
@@ -1535,19 +1456,10 @@ registerTool(
                         ? data.message.trim()
                         : '';
                 const errorMessage = pageMessage || queryResponse.errorMsg;
-                return {
-                    content: [
-                        {
-                            type: 'text',
-                            text: getPresaleHint(date) ??
-                                (toolNotice(
-                                    'NO_INTERLINE_RESULTS',
-                                    '未查询到符合条件的中转方案。',
-                                    errorMessage
-                                )),
-                        },
-                    ],
-                };
+                const hint = getPresaleHint(date);
+                return hint
+                    ? toolNotice('PRESALE_HINT', hint)
+                    : toolNotice('NO_INTERLINE_RESULTS', '未查询到符合条件的中转方案。', errorMessage);
             }
             const { middleList, can_query, result_index } = data;
             const matched: InterlineData[] = [];
@@ -1565,14 +1477,7 @@ registerTool(
             try {
                 pageTickets = parseInterlinesInfo(matched, showDetailedPrice);
             } catch (error) {
-                return {
-                    content: [
-                        {
-                            type: 'text',
-                            text: toolError('TICKET_PARSE_FAILED', '解析中转余票数据失败。', String(error)),
-                        },
-                    ],
-                };
+                return toolError('TICKET_PARSE_FAILED', '解析中转余票数据失败。', String(error));
             }
             const qualifying = filterTicketsInfo<InterlineInfo>(
                 pageTickets,
@@ -1685,14 +1590,7 @@ registerTool(
             searchParams
         );
         if (searchResponse?.data == null || searchResponse.data.length == 0) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolNotice('TRAIN_NOT_FOUND', '未查询到对应车次。'),
-                    },
-                ],
-            };
+            return toolNotice('TRAIN_NOT_FOUND', '未查询到对应车次。');
         }
 
         const searchData = searchResponse.data[0];
@@ -1704,14 +1602,7 @@ registerTool(
         const queryUrl = `${API_BASE}/otn/queryTrainInfo/query`;
         const cookies = await getCookie();
         if (cookies == null || Object.entries(cookies).length === 0) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。'),
-                    },
-                ],
-            };
+            return toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
         }
         const queryResponse = await make12306Request<RouteQueryResponse>(
             queryUrl,
@@ -1719,29 +1610,16 @@ registerTool(
             { Cookie: formatCookies(cookies) }
         );
         if (queryResponse == null || queryResponse.data == undefined) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: toolError('TRAIN_ROUTE_REQUEST_FAILED', '获取列车经停信息失败，请稍后重试。'),
-                    },
-                ],
-            };
+            return toolError('TRAIN_ROUTE_REQUEST_FAILED', '获取列车经停信息失败，请稍后重试。');
         }
         const routeStationsData = queryResponse.data.data;
         if (routeStationsData == null) {
-            return {
-                content: [
-                    { type: 'text', text: toolNotice('TRAIN_ROUTE_NOT_FOUND', '未查询到相关车次信息。') },
-                ],
-            };
+            return toolNotice('TRAIN_ROUTE_NOT_FOUND', '未查询到相关车次信息。');
         }
         const routeStationsInfo =
             parseRouteStationsInfo(routeStationsData);
         if (routeStationsInfo.length == 0) {
-            return {
-                content: [{ type: 'text', text: toolNotice('TRAIN_ROUTE_NOT_FOUND', '未查询到相关车次信息。') }],
-            };
+            return toolNotice('TRAIN_ROUTE_NOT_FOUND', '未查询到相关车次信息。');
         }
         var formatedResult;
         switch (format) {
@@ -1761,18 +1639,18 @@ registerTool(
 async function getStations(): Promise<Record<string, StationData>> {
     const html = await make12306Request<string>(WEB_URL);
     if (html == null) {
-        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。'));
+        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。').content[0].text);
     }
     const match = html.match('.(/script/core/common/station_name.+?.js)');
     if (match == null) {
-        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
     }
     const stationNameJSFilePath = match[0];
     const stationNameJS = await make12306Request<string>(
         new URL(stationNameJSFilePath, WEB_URL)
     );
     if (stationNameJS == null) {
-        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
     }
     const rawData = stationNameJS.replace('var station_names =\'', '').replace('\';', '');
     const stationsData = parseStationsData(rawData);
@@ -1782,11 +1660,11 @@ async function getStations(): Promise<Record<string, StationData>> {
 async function getTicketQueryPath(): Promise<string> {
     const html = await make12306Request<string>(TICKETS_QUERY_INIT_URL, new URLSearchParams());
     if (html == null) {
-        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。'));
+        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。').content[0].text);
     }
     const match = html.match(/ var CLeftTicketUrl = '(.+?)'/);
     if (match == null) {
-        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
     }
     return match[1];
 }
@@ -1798,11 +1676,11 @@ async function getLCQueryPath(): Promise<string> {
         }
     );
     if (html == null) {
-        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。'));
+        throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。').content[0].text);
     }
     const match = html.match(/ var lc_search_url = '(.+?)'/);
     if (match == null) {
-        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。'));
+        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
     }
     return match[1];
 }

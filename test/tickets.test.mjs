@@ -100,6 +100,11 @@ async function call(name, overrides = {}) {
 test('ticket formats ignore case and CSV keeps the prices in one column', async () => {
     assert.equal((await call('get-tickets', { format: 'JSON', limitedNum: 1 }))[0].start_train_code, 'G2');
     assert.deepEqual(await call('get-interline-tickets', { format: 'JSON' }), []);
+    const emptyTransfer = await rpc('tools/call', {
+        name: 'get-interline-tickets',
+        arguments: { ...args, format: 'text' },
+    });
+    assert.match(emptyTransfer.content[0].text, /^\[提示 INTERLINE_NOT_FOUND\]/);
 
     const header = '车次,出发站,到达站,出发时间,到达时间,历时,票价,特色标签';
     const csv = await rpc('tools/call', {
@@ -119,6 +124,14 @@ test('ticket formats ignore case and CSV keeps the prices in one column', async 
     assert.equal(empty.content[0].text, header + '\n');
 });
 
+test('tool failures use MCP error results', async () => {
+    const result = await rpc('tools/call', {
+        name: 'get-tickets',
+        arguments: { ...args, fromStation: '不存在的车站' },
+    });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /STATION_NOT_FOUND/);
+});
 test('direct and transfer: preferred seat inventory, exact standing marker and discount details', async () => {
     const [directResult] = await call('get-tickets', { showDetailedPrice: true });
     const row = trip();
@@ -277,6 +290,8 @@ test('direct: default scope treats city names as whole-city and specific station
     assert.deepEqual(city.map(row => row.start_train_code), ['G1', 'G2', 'G3']);
     const exact = await call('get-tickets', { fromStation: '北京南', limitedNum: 0 });
     assert.deepEqual(exact.map(row => row.start_train_code), ['G2', 'G3']);
+    const exactWithSuffix = await call('get-tickets', { toStation: '上海站', limitedNum: 0 });
+    assert.deepEqual(exactWithSuffix.map(row => row.start_train_code), ['G4']);
     const none = await call('get-tickets', { fromStation: '北京', fromScope: 'exact', limitedNum: 0 });
     assert.deepEqual(none, []);
     const codeExact = await call('get-tickets', { fromStation: 'VNP', limitedNum: 0 });
