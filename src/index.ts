@@ -532,24 +532,28 @@ function formatTicketsInfo(ticketsInfo: TicketInfo[]): string {
     return result;
 }
 
+function escapeCsvField(value: string): string {
+    return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
 function formatTicketsInfoCSV(ticketsInfo: TicketInfo[]): string {
-    if (ticketsInfo.length === 0) {
-        return '没有查询到相关车次信息';
+    const rows = ['车次,出发站,到达站,出发时间,到达时间,历时,票价,特色标签'];
+    for (const ticket of ticketsInfo) {
+        const prices = ticket.prices.map((price) =>
+            `${price.seat_name}: ${formatTicketStatus(price.num)}${price.price}元`
+        );
+        rows.push([
+            ticket.start_train_code,
+            `${ticket.from_station}(telecode:${ticket.from_station_telecode})`,
+            `${ticket.to_station}(telecode:${ticket.to_station_telecode})`,
+            ticket.start_time,
+            ticket.arrive_time,
+            ticket.lishi,
+            `[${prices.join(',')}]`,
+            ticket.dw_flag.length === 0 ? '/' : ticket.dw_flag.join('&'),
+        ].map(escapeCsvField).join(','));
     }
-    let result = '车次,出发站,到达站,出发时间,到达时间,历时,票价,特色标签\n';
-    ticketsInfo.forEach((ticketInfo) => {
-        let infoStr = '';
-        infoStr += `${ticketInfo.start_train_code},${ticketInfo.from_station}(telecode:${ticketInfo.from_station_telecode}),${ticketInfo.to_station}(telecode:${ticketInfo.to_station_telecode}),${ticketInfo.start_time},${ticketInfo.arrive_time},${ticketInfo.lishi},[`;
-        ticketInfo.prices.forEach((price) => {
-            const ticketStatus = formatTicketStatus(price.num);
-            infoStr += `${price.seat_name}: ${ticketStatus}${price.price}元,`;
-        });
-        infoStr += `],${
-            ticketInfo.dw_flag.length == 0 ? '/' : ticketInfo.dw_flag.join('&')
-        }`;
-        result += `${infoStr}\n`;
-    });
-    return result;
+    return rows.join('\n') + '\n';
 }
 
 function formatRouteStationsInfo(
@@ -1151,7 +1155,8 @@ registerTool(
             .describe('返回的余票数量限制，默认为0，即不限制。'),
         format: z
             .string()
-            .regex(/^(text|csv|json)$/i)
+            .toLowerCase()
+            .regex(/^(text|csv|json)$/)
             .default('text')
             .optional()
             .describe(
@@ -1400,7 +1405,8 @@ registerTool(
             .describe('返回的中转余票数量限制，默认为10。'),
         format: z
             .string()
-            .regex(/^(text|json)$/i)
+            .toLowerCase()
+            .regex(/^(text|json)$/)
             .default('text')
             .optional()
             .describe(
@@ -1631,7 +1637,8 @@ registerTool(
             ),
         format: z
             .string()
-            .regex(/^(text|json)$/i)
+            .toLowerCase()
+            .regex(/^(text|json)$/)
             .default('text')
             .optional()
             .describe(

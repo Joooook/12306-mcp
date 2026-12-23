@@ -96,6 +96,28 @@ async function call(name, overrides = {}) {
     return JSON.parse(result.content[0].text);
 }
 
+test('ticket formats ignore case and CSV keeps the prices in one column', async () => {
+    assert.equal((await call('get-tickets', { format: 'JSON', limitedNum: 1 }))[0].start_train_code, 'G2');
+    assert.deepEqual(await call('get-interline-tickets', { format: 'JSON' }), []);
+
+    const header = '车次,出发站,到达站,出发时间,到达时间,历时,票价,特色标签';
+    const csv = await rpc('tools/call', {
+        name: 'get-tickets',
+        arguments: { ...args, format: 'CSV', limitedNum: 1 },
+    });
+    assert.ok(!csv.isError, JSON.stringify(csv));
+    const [firstLine, row, trailing] = csv.content[0].text.split('\n');
+    assert.equal(firstLine, header);
+    assert.match(row, /^(?:[^",]*,){6}"\[优选一等座: 剩余2张票200元,一等座: 无票150元,.*\]",\/$/);
+    assert.equal(trailing, '');
+
+    const empty = await rpc('tools/call', {
+        name: 'get-tickets',
+        arguments: { ...args, toStation: 'NKH', format: 'csv' },
+    });
+    assert.equal(empty.content[0].text, header + '\n');
+});
+
 test('direct and transfer: preferred seat inventory, exact standing marker and discount details', async () => {
     const [directResult] = await call('get-tickets');
     const row = trip();
