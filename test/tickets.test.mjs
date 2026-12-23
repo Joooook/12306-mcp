@@ -19,6 +19,12 @@ const direct = (train, from, to = 'AOH', overrides = {}) => {
     };
     return TicketDataKeys.map(key => row[key] ?? '').join('|');
 };
+const pricedSeats = {
+    gg_num: '2', zy_num: '无', ze_num: '有', wz_num: '3', rw_num: '无', srrb_num: '2', qt_num: '3',
+    priceCodes: 'D020000001M015000001O012344000O0120030013040000000F030000001H050000001G060000001X070000001',
+    seat_discount_info: 'M0085D0100O0085O1075W00903210031085',
+    bed_level_info: '310420032041003304000',
+};
 const leg = (train, from, to, start, end, duration) => ({
     train_no: train, station_train_code: train, from_station_telecode: from,
     to_station_telecode: to, from_station_name: stationMap[from], to_station_name: stationMap[to],
@@ -32,7 +38,7 @@ const trip = (from = 'VNP', to = 'AOH') => ({
     fullList: [leg('G65', from, 'NKH', '19:50', '23:30', '03:40'), leg('G4791', 'NKH', to, '23:30', '23:30', '00:00')],
 });
 const allRows = [
-    direct('G1', 'FTP'), direct('G2', 'VNP'),
+    direct('G1', 'FTP'), direct('G2', 'VNP', 'AOH', { ...pricedSeats, yp_info_new: pricedSeats.priceCodes }),
     direct('G3', 'VNP', 'AOH', { start_time: '23:50', arrive_time: '00:10', lishi: '00:20' }),
     direct('G4', 'VNP', 'SHH'),
 ];
@@ -89,6 +95,47 @@ async function call(name, overrides = {}) {
     assert.ok(!result.isError, JSON.stringify(result));
     return JSON.parse(result.content[0].text);
 }
+
+test('direct and transfer: preferred seat inventory, exact standing marker and discount details', async () => {
+    const [directResult] = await call('get-tickets');
+    const row = trip();
+    Object.assign(row.fullList[0], pricedSeats, { yp_info: pricedSeats.priceCodes });
+    interlineRows = [row];
+    const [transferResult] = await call('get-interline-tickets', { middleStation: 'NKH', limitedNum: 1 });
+    for (const prices of [directResult.prices, transferResult.ticketList[0].prices]) {
+        assert.ok(prices.every(p => !('discount' in p) && !('discounts' in p) && !('berth_prices' in p)));
+        assert.deepEqual(prices.map(p => [p.seat_type_code, p.num, p.price, p.details]), [
+            ['D', '2', 200, undefined],
+            ['M', '无', 150, [{ code: 'M0', name: '一等座', discount: 8.5 }]],
+            ['O', '有', 123.4, [
+                { code: 'O0', name: '二等座', discount: 8.5 },
+                { code: 'O1', name: '二等座', discount: 7.5 },
+            ]],
+            ['W', '3', 120, [{ code: 'W0', name: '无座', discount: 9 }]],
+            ['3', null, 400, [
+                { code: '31', name: '下铺', price: 420, discount: 8.5 },
+                { code: '32', name: '中铺', price: 410 },
+                { code: '33', name: '上铺', price: 400 },
+            ]],
+            ['F', '2', 300, undefined],
+            ['H', null, 500, undefined],
+            ['G', null, 600, undefined],
+            ['X', null, 700, undefined],
+        ]);
+        assert.deepEqual(prices.slice(-4).map(p => [p.seat_name, p.short]), [
+            ['动卧', 'srrb'],
+            ['一人软包', 'qt'],
+            ['二人软包', 'qt'],
+            ['未知席别（X）', 'qt'],
+        ]);
+    }
+
+    for (const format of ['text', 'csv']) {
+        const result = await rpc('tools/call', { name: 'get-tickets', arguments: { ...args, format } });
+        assert.ok(!result.isError, JSON.stringify(result));
+        assert.match(result.content[0].text, /一人软包: 余票未知/);
+    }
+});
 
 test('direct: boarding date comes from the query date, not start_train_date', async () => {
     const rows = await call('get-tickets', { fromStation: 'VNP', toStation: 'AOH' });

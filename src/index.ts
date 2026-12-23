@@ -42,20 +42,6 @@ const LCQUERY_INIT_URL = 'https://kyfw.12306.cn/otn/lcQuery/init';
 const TICKETS_QUERY_INIT_URL = 'https://kyfw.12306.cn/otn/leftTicket/init';
 const LCQUERY_PATH = await getLCQueryPath();
 const TICKETS_QUERY_PATH = await getTicketQueryPath();
-const MISSING_STATIONS: StationData[] = [
-    {
-        station_id: '@cdd',
-        station_name: '成  都东',
-        station_code: 'WEI',
-        station_pinyin: 'chengdudong',
-        station_short: 'cdd',
-        station_index: '',
-        code: '1707',
-        city: '成都',
-        r1: '',
-        r2: '',
-    },
-];
 const STATIONS: Record<string, StationData> = await getStations(); //以Code为键
 const CITY_STATIONS: Record<
     string,
@@ -128,29 +114,67 @@ const SEAT_SHORT_TYPES = {
     yz: '硬座',
     wz: '无座',
     qt: '其他',
-    gg: '',
+    gg: '优选一等座',
     yb: '',
 };
 
-const SEAT_TYPES = {
-    '9': { name: '商务座', short: 'swz' },
-    P: { name: '特等座', short: 'tz' },
-    M: { name: '一等座', short: 'zy' },
-    D: { name: '优选一等座', short: 'zy' },
-    O: { name: '二等座', short: 'ze' },
-    S: { name: '二等包座', short: 'ze' },
-    '6': { name: '高级软卧', short: 'gr' },
-    A: { name: '高级动卧', short: 'gr' },
-    '4': { name: '软卧', short: 'rw' },
-    I: { name: '一等卧', short: 'rw' },
-    F: { name: '动卧', short: 'rw' },
-    '3': { name: '硬卧', short: 'yw' },
-    J: { name: '二等卧', short: 'yw' },
-    '2': { name: '软座', short: 'rz' },
-    '1': { name: '硬座', short: 'yz' },
-    W: { name: '无座', short: 'wz' },
-    WZ: { name: '无座', short: 'wz' },
-    H: { name: '其他', short: 'qt' },
+const SEAT_NAMES: Record<string, string> = {
+    A: '高级动卧',
+    B: '混编硬座',
+    C: '混编硬卧',
+    D: '优选一等座',
+    E: '特等软座',
+    F: '动卧',
+    G: '二人软包',
+    H: '一人软包',
+    I: '一等卧',
+    J: '二等卧',
+    K: '混编软座',
+    L: '混编软卧',
+    M: '一等座',
+    O: '二等座',
+    P: '特等座',
+    Q: '多功能座',
+    S: '二等包座',
+    '0': '棚车',
+    '1': '硬座',
+    '2': '软座',
+    '3': '硬卧',
+    '4': '软卧',
+    '5': '包厢硬卧',
+    '6': '高级软卧',
+    '7': '一等软座',
+    '8': '二等软座',
+    '9': '商务座',
+    W: '无座',
+    A1: '下铺', A3: '上铺', F1: '下铺', F3: '上铺',
+    H1: '下铺', H3: '上铺', I1: '下铺', I3: '上铺',
+    J1: '下铺', J2: '中铺', J3: '上铺',
+    '31': '下铺', '32': '中铺', '33': '上铺',
+    '41': '下铺', '43': '上铺', '61': '下铺', '63': '上铺',
+};
+
+const SEAT_STOCK_FIELDS: Partial<Record<string, Extract<
+    keyof (TicketData | InterlineTicketData),
+    `${string}_num`
+>>> = {
+    '9': 'swz_num',
+    P: 'tz_num',
+    M: 'zy_num',
+    D: 'gg_num',
+    O: 'ze_num',
+    S: 'ze_num',
+    '6': 'gr_num',
+    A: 'gr_num',
+    '4': 'rw_num',
+    I: 'rw_num',
+    F: 'srrb_num',
+    '3': 'yw_num',
+    J: 'yw_num',
+    '2': 'rz_num',
+    '1': 'yz_num',
+    W: 'wz_num',
+    WZ: 'wz_num',
 };
 
 const DW_FLAGS = [
@@ -421,6 +445,7 @@ function parseTicketsInfo(
         const prices = extractPrices(
             ticket.yp_info_new,
             ticket.seat_discount_info,
+            ticket.bed_level_info,
             ticket
         );
         const dw_flag = extractDWFlags(ticket.dw_flag);
@@ -456,10 +481,14 @@ function parseTicketsInfo(
 
 /**
  * 格式化票量信息，提供语义化描述
- * @param num 票量数字或状态字符串
+ * @param num 票量数字、状态字符串或 null（余票未知）
  * @returns 格式化后的票量描述
  */
-function formatTicketStatus(num: string): string {
+function formatTicketStatus(num: string | null): string {
+    if (num === null) {
+        return '余票未知';
+    }
+
     // 检查是否为纯数字
     if (num.match(/^\d+$/)) {
         const count = parseInt(num);
@@ -606,6 +635,7 @@ function parseInterlinesTicketInfo(ticket: InterlineData) {
         const prices = extractPrices(
             interlineTicketData.yp_info,
             interlineTicketData.seat_discount_info,
+            interlineTicketData.bed_level_info,
             interlineTicketData
         );
         result.push({
@@ -718,50 +748,54 @@ function extractLishi(all_lishi: string): string {
 function extractPrices(
     yp_info: string,
     seat_discount_info: string,
+    bed_level_info: string,
     ticketData: TicketData | InterlineTicketData
 ): Price[] {
     const PRICE_STR_LENGTH = 10;
     const DISCOUNT_STR_LENGTH = 5;
+    const BED_STR_LENGTH = 7;
     const prices: Price[] = [];
-    const discounts: { [key: string]: number } = {};
-    for (let i = 0; i < seat_discount_info.length / DISCOUNT_STR_LENGTH; i++) {
-        const discount_str = seat_discount_info.slice(
-            i * DISCOUNT_STR_LENGTH,
-            (i + 1) * DISCOUNT_STR_LENGTH
-        );
-        discounts[discount_str[0]] = parseInt(discount_str.slice(1), 10);
+    const discounts: Record<string, number> = {};
+    const berthPrices: Record<string, number> = {};
+    for (let i = 0; i < (bed_level_info?.length ?? 0); i += BED_STR_LENGTH) {
+        const part = bed_level_info.slice(i, i + BED_STR_LENGTH);
+        if (/^..\d{5}$/.test(part)) {
+            berthPrices[part.slice(0, 2)] = Number(part.slice(2)) / 10;
+        }
+    }
+    for (let i = 0; i < (seat_discount_info?.length ?? 0); i += DISCOUNT_STR_LENGTH) {
+        const part = seat_discount_info.slice(i, i + DISCOUNT_STR_LENGTH);
+        if (/^..\d{3}$/.test(part)) {
+            discounts[part.slice(0, 2)] = Number(part.slice(2)) / 10;
+        }
     }
 
-    for (let i = 0; i < yp_info.length / PRICE_STR_LENGTH; i++) {
-        const price_str = yp_info.slice(
-            i * PRICE_STR_LENGTH,
-            (i + 1) * PRICE_STR_LENGTH
-        );
-        var seat_type_code;
-        if (parseInt(price_str.slice(6, 10), 10) >= 3000) {
-            // 根据12306的js逆向出来的，不懂。
-            seat_type_code = 'W'; // 为无座
-        } else if (!Object.keys(SEAT_TYPES).includes(price_str[0])) {
-            seat_type_code = 'H'; // 其他坐席
-        } else {
-            seat_type_code = price_str[0];
-        }
-        const seat_type = SEAT_TYPES[seat_type_code as keyof typeof SEAT_TYPES];
-        const price = parseInt(price_str.slice(1, 6), 10) / 10;
-        const discount =
-            seat_type_code in discounts ? discounts[seat_type_code] : null;
+    for (let i = 0; i < (yp_info?.length ?? 0); i += PRICE_STR_LENGTH) {
+        const part = yp_info.slice(i, i + PRICE_STR_LENGTH);
+        if (part.length !== PRICE_STR_LENGTH || !/^\d{5}$/.test(part.slice(1, 6))) continue;
+        const code = part[6] === '3' ? 'W' : part[0];
+        const seatName = Object.hasOwn(SEAT_NAMES, code)
+            ? SEAT_NAMES[code]
+            : `未知席别（${code}）`;
+        const stockField = SEAT_STOCK_FIELDS[code];
+        const price = Number(part.slice(1, 6)) / 10;
+        const detailKeys = new Set([
+            ...Object.keys(berthPrices).filter(key => key[0] === code && Object.hasOwn(SEAT_NAMES, key)),
+            ...Object.keys(discounts).filter(key => key[0] === code && discounts[key] !== 10),
+        ]);
+        const detailItems = [...detailKeys].map(key => ({
+            code: key,
+            name: SEAT_NAMES[key] ?? seatName,
+            ...(berthPrices[key] !== undefined && { price: berthPrices[key] }),
+            ...(discounts[key] !== undefined && discounts[key] !== 10 && { discount: discounts[key] }),
+        }));
         prices.push({
-            seat_name: seat_type.name,
-            short: seat_type.short,
-            seat_type_code,
-            num: ticketData[
-                `${seat_type.short}_num` as keyof (
-                    | TicketData
-                    | InterlineTicketData
-                )
-            ],
+            seat_name: seatName,
+            short: stockField?.slice(0, -4) ?? 'qt',
+            seat_type_code: code,
+            num: stockField ? ticketData[stockField] || null : null,
             price,
-            discount,
+            ...(detailItems.length && { details: detailItems }),
         });
     }
     return prices;
@@ -1706,12 +1740,6 @@ async function getStations(): Promise<Record<string, StationData>> {
     }
     const rawData = stationNameJS.replace('var station_names =\'', '').replace('\';', '');
     const stationsData = parseStationsData(rawData);
-    // 加上缺失的车站信息
-    for (const station of MISSING_STATIONS) {
-        if (!stationsData[station.station_code]) {
-            stationsData[station.station_code] = station;
-        }
-    }
     return stationsData;
 }
 

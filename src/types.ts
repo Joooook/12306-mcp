@@ -165,9 +165,9 @@ export interface Price {
     seat_name: string;
     short: string;
     seat_type_code: string;
-    num: string;
+    num: string | null;
     price: number;
-    discount: number | null;
+    details?: { code: string; name: string; price?: number; discount?: number }[];
 }
 
 export type RouteStationData = {

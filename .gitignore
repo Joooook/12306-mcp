@@ -136,3 +136,4 @@ dist
 .pnp.*
 
 .vscode/
+reference/
