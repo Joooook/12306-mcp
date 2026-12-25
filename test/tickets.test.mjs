@@ -213,3 +213,12 @@ test('transfer: total duration pads minutes and hours', async () => {
     interlineRows = [{ ...short, all_lishi: '5分钟', all_lishi_minutes: 5 }];
     assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '00:05');
 });
+
+test('format: an upper-case format gives the same result as the lower-case one', async () => {
+    interlineRows = [trip()];
+    for (const [name, format] of [['get-tickets', 'JSON'], ['get-tickets', 'CSV'], ['get-interline-tickets', 'JSON']]) {
+        const lower = await rpc('tools/call', { name, arguments: { ...args, format: format.toLowerCase() } });
+        const upper = await rpc('tools/call', { name, arguments: { ...args, format } });
+        assert.equal(upper.content[0].text, lower.content[0].text, `${name} with format ${format}`);
+    }
+});

@@ -1237,7 +1237,7 @@ registerTool(
             limitedNum
         );
         var formatedResult;
-        switch (format) {
+        switch (format?.toLowerCase()) {
             case 'csv':
                 formatedResult = formatTicketsInfoCSV(filteredTicketsInfo);
                 break;
@@ -1546,7 +1546,7 @@ registerTool(
             limitedNum
         );
         var formatedResult;
-        switch (format) {
+        switch (format?.toLowerCase()) {
             case 'json':
                 formatedResult = JSON.stringify(filteredInterlineTicketsInfo);
                 break;
@@ -1674,7 +1674,7 @@ registerTool(
             };
         }
         var formatedResult;
-        switch (format) {
+        switch (format?.toLowerCase()) {
             case 'json':
                 formatedResult = JSON.stringify(routeStationsInfo);
                 break;
