@@ -38,6 +38,9 @@ bower_components
 # TypeScript build output
 /build/
 
+# TypeScript build output
+build/
+
 # Dependency directories
 node_modules/
 jspm_packages/
