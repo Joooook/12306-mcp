@@ -17,8 +17,7 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import axios from 'axios';
 import { z } from 'zod';
-import { differenceInCalendarDays, format, parse, subDays } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone } from 'date-fns-tz';
 import { toolError, toolNotice } from './errors.js';
 import {
     InterlineData,
@@ -375,6 +374,15 @@ function parseTicketsData(rawData: string[]): TicketData[] {
     return result;
 }
 
+// 车次时间均为北京时间，用 UTC 做日历运算，避免服务器本地时区和夏令时干扰。
+function getArrivalDate(date: string, startTime: string, duration: string): string {
+    const [startHours, startMinutes] = startTime.split(':').map(Number);
+    const [hours, minutes] = duration.split(':').map(Number);
+    const arrival = new Date(date);
+    arrival.setUTCHours(startHours + hours, startMinutes + minutes);
+    return arrival.toISOString().slice(0, 10);
+}
+
 function parseTicketsInfo(
     ticketsData: TicketData[],
     map: Record<string, string>,
@@ -391,21 +399,10 @@ function parseTicketsInfo(
             showDetailedPrice
         );
         const dw_flag = extractDWFlags(ticket.dw_flag);
-        const startHours = parseInt(ticket.start_time.split(':')[0]);
-        const startMinutes = parseInt(ticket.start_time.split(':')[1]);
-        const durationHours = parseInt(ticket.lishi.split(':')[0]);
-        const durationMinutes = parseInt(ticket.lishi.split(':')[1]);
-        const startDate = parse(date, 'yyyy-MM-dd', new Date());
-        startDate.setHours(startHours, startMinutes);
-        const arriveDate = new Date(startDate);
-        arriveDate.setHours(
-            startHours + durationHours,
-            startMinutes + durationMinutes
-        );
         result.push({
             train_no: ticket.train_no,
-            start_date: format(startDate, 'yyyy-MM-dd'),
-            arrive_date: format(arriveDate, 'yyyy-MM-dd'),
+            start_date: date,
+            arrive_date: getArrivalDate(date, ticket.start_time, ticket.lishi),
             start_train_code: ticket.station_train_code,
             start_time: ticket.start_time,
             arrive_time: ticket.arrive_time,
@@ -555,10 +552,7 @@ function filterTicketsInfo<T extends TicketInfo | InterlineInfo>(
 function parseInterlinesTicketInfo(ticket: InterlineData, showDetailedPrice: boolean) {
     const result: TicketInfo[] = [];
     const first = ticket.fullList[0];
-    const [hours, minutes] = first.start_time.split(':').map(Number);
-    const [durationHours, durationMinutes] = first.lishi.split(':').map(Number);
-    const firstArrival = parse(ticket.train_date, 'yyyy-MM-dd', new Date());
-    firstArrival.setHours(hours + durationHours, minutes + durationMinutes);
+    const firstArrival = getArrivalDate(ticket.train_date, first.start_time, first.lishi);
 
     for (const [index, interlineTicketData] of ticket.fullList.entries()) {
         const prices = extractPrices(
@@ -572,7 +566,7 @@ function parseInterlinesTicketInfo(ticket: InterlineData, showDetailedPrice: boo
             train_no: interlineTicketData.train_no,
             start_train_code: interlineTicketData.station_train_code,
             start_date: index === 0 ? ticket.train_date : ticket.middle_date,
-            arrive_date: index === 0 ? format(firstArrival, 'yyyy-MM-dd') : ticket.arrive_date,
+            arrive_date: index === 0 ? firstArrival : ticket.arrive_date,
             start_time: interlineTicketData.start_time,
             arrive_time: interlineTicketData.arrive_time,
             lishi: interlineTicketData.lishi,
@@ -776,20 +770,15 @@ function extractDWFlags(dw_flag_str?: string | null): string[] {
     return result;
 }
 
-function checkDate(date: string): boolean {
-    const timeZone = 'Asia/Shanghai';
-    const nowInShanghai = toZonedTime(new Date(), timeZone);
-    nowInShanghai.setHours(0, 0, 0, 0);
-    const inputInShanghai = toZonedTime(new Date(date), timeZone);
-    inputInShanghai.setHours(0, 0, 0, 0);
-    return inputInShanghai >= nowInShanghai;
+function todayInShanghai(): string {
+    return formatInTimeZone(new Date(), 'Asia/Shanghai', 'yyyy-MM-dd');
 }
 
-function getPresaleHint(date: string, now = new Date()): string | null {
-    const today = toZonedTime(now, 'Asia/Shanghai');
-    const travelDate = parse(date, 'yyyy-MM-dd', today);
-    if (differenceInCalendarDays(travelDate, today) > 14) {
-        const saleDate = format(subDays(travelDate, 14), 'yyyy-MM-dd');
+function getPresaleHint(date: string): string | null {
+    const sale = new Date(date);
+    sale.setUTCDate(sale.getUTCDate() - 14);
+    const saleDate = sale.toISOString().slice(0, 10);
+    if (saleDate > todayInShanghai()) {
         return `12306通常提前15天（含当天）预售车票，所选日期的车票可能尚未开售，预计于${saleDate}开售，具体起售时间因车站而异。`;
     }
     return null;
@@ -910,11 +899,8 @@ registerTool(
     {},
     async () => {
         try {
-            const timeZone = 'Asia/Shanghai';
-            const nowInShanghai = toZonedTime(new Date(), timeZone);
-            const formattedDate = format(nowInShanghai, 'yyyy-MM-dd');
             return {
-                content: [{ type: 'text', text: formattedDate }],
+                content: [{ type: 'text', text: todayInShanghai() }],
             };
         } catch (error) {
             console.error('Error getting current date:', error);
@@ -1025,9 +1011,7 @@ registerTool(
     'get-tickets',
     '查询12306余票信息。',
     {
-        date: z
-            .string()
-            .length(10)
+        date: z.iso.date()
             .describe(
                 '查询日期，格式为 "yyyy-MM-dd"。如果用户提供的是相对日期（如“明天”），请务必先调用 `get-current-date` 接口获取当前日期，并计算出目标日期。'
             ),
@@ -1110,7 +1094,7 @@ registerTool(
         format,
     }) => {
         // 检查日期是否早于当前日期
-        if (!checkDate(date)) {
+        if (date < todayInShanghai()) {
             return toolError('DATE_INVALID', '查询日期不能早于今天。');
         }
         const { resolveStation } = await stationIndex.get();
@@ -1235,9 +1219,7 @@ registerTool(
     'get-interline-tickets',
     '查询12306中转余票信息。尚且只支持查询前十条。',
     {
-        date: z
-            .string()
-            .length(10)
+        date: z.iso.date()
             .describe(
                 '查询日期，格式为 "yyyy-MM-dd"。如果用户提供的是相对日期（如“明天”），请务必先调用 `get-current-date` 接口获取当前日期，并计算出目标日期。'
             ),
@@ -1334,7 +1316,7 @@ registerTool(
         format,
     }) => {
         // 检查日期是否早于当前日期
-        if (!checkDate(date)) {
+        if (date < todayInShanghai()) {
             return toolError('DATE_INVALID', '查询日期不能早于今天。');
         }
         const { resolveStation } = await stationIndex.get();
@@ -1503,9 +1485,7 @@ registerTool(
         trainCode: z
             .string()
             .describe('要查询的车次 `train_code`，例如"G1033"。'),
-        departDate: z
-            .string()
-            .length(10)
+        departDate: z.iso.date()
             .describe(
                 '列车出发的日期 (格式: yyyy-MM-dd)。如果用户提供的是相对日期，请务必先调用 `get-current-date` 解析。'
             ),

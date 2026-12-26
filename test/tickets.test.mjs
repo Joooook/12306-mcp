@@ -106,6 +106,20 @@ test('startup, discovery and current date work offline', async () => {
     assert.equal(fetch.mock.callCount(), 0);
 });
 
+test('reject invalid calendar dates and past ticket dates before network access', async () => {
+    for (const name of ['get-tickets', 'get-interline-tickets']) {
+        for (const date of ['2099-02-29', '2099-04-31', '2099/12/31']) {
+            await assert.rejects(call(name, { date }), /date/);
+        }
+        await assert.rejects(call(name, { date: '2000-01-01' }), /DATE_INVALID/);
+    }
+    await assert.rejects(call('get-train-route-stations', {
+        trainCode: 'G1', departDate: '2099-02-29',
+    }), /departDate/);
+    assert.equal(axios.get.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('station tools and resource retry an empty download and share the index', async () => {
     const lookup = () => rpc('tools/call', {
         name: 'get-station-by-telecode', arguments: { stationTelecode: 'VNP' },
@@ -273,6 +287,11 @@ test('direct: boarding date comes from the query date, not start_train_date', as
     // G3 departs 23:50 and arrives next day.
     assert.equal(rows[1].start_date, date);
     assert.equal(rows[1].arrive_date, '2100-01-01');
+});
+
+test('direct: a leap-day departure can arrive in March', async () => {
+    const rows = await call('get-tickets', { date: '2096-02-29' });
+    assert.deepEqual(rows.map(row => row.arrive_date), ['2096-02-29', '2096-03-01']);
 });
 
 test('transfer: midnight wait separates first arrival from second boarding', async () => {
