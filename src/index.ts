@@ -3,6 +3,7 @@
 // Data一般用于表示从服务器上请求到的数据，Info一般表示解析并筛选过的要传输给大模型的数据。变量使用驼峰命名，常量使用全大写下划线命名。
 import { program } from 'commander';
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'node:http';
+import { createRequire } from 'node:module';
 import { AddressInfo } from 'node:net';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import {
@@ -37,7 +38,7 @@ import {
     TrainSearchData,
 } from './types.js';
 
-const VERSION = '0.3.11';
+const { version: VERSION } = createRequire(import.meta.url)('../package.json');
 const REQUEST_TIMEOUT_MS = 15000;
 const API_BASE = 'https://kyfw.12306.cn';
 const SEARCH_API_BASE = 'https://search.12306.cn';
