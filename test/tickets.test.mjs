@@ -243,6 +243,74 @@ test('transfer: midnight wait separates first arrival from second boarding', asy
         [[date, date], [next, next]]);
 });
 
+test('text shows features only on tagged trains and tolerates missing flags', async t => {
+    const original = allRows.splice(0, allRows.length,
+        direct('G1', 'VNP', 'AOH', { dw_flag: '#1#Q#####' }), direct('G2', 'VNP'));
+    t.after(() => allRows.splice(0, allRows.length, ...original));
+    const request = name => rpc('tools/call', { name, arguments: { ...args, format: 'text' } });
+    const directText = (await request('get-tickets')).content[0].text;
+    assert.match(directText, /G1 .*\n- 特色: 复兴号、静音车厢\nG2 /);
+    assert.equal(directText.match(/- 特色:/g).length, 1);
+
+    const row = trip();
+    delete row.fullList[0].dw_flag;
+    row.fullList[1].dw_flag = '5#1';
+    interlineRows = [row];
+    const transferText = (await request('get-interline-tickets')).content[0].text;
+    assert.match(transferText, /G4791 .*\n\t- 特色: 智能动车组、复兴号/);
+    assert.equal(transferText.match(/- 特色:/g).length, 1);
+    row.fullList[1].dw_flag = null;
+    assert.deepEqual((await call('get-interline-tickets'))[0].ticketList.map(leg => leg.dw_flag), [[], []]);
+});
+
+test('direct: prefixes and features are independent filters', async t => {
+    const trains = ['G1', 'T2', 'K3', 'C4', 'S5', 'Z6', 'N7', 'V8', 'D9', 'Y10', 'X11', '1234'];
+    const features = {
+        G1: '5#1#Q', T2: '#1', C4: '5', K3: '#####D',
+        D9: '##R####1#z', V8: '######z#1',
+    };
+    const original = allRows.splice(0, allRows.length, ...trains.map(code =>
+        direct(code, 'VNP', 'AOH', { dw_flag: features[code] })
+    ));
+    t.after(() => allRows.splice(0, allRows.length, ...original));
+    const codes = async (trainFilterFlags, trainFeatures) =>
+        (await call('get-tickets', { trainFilterFlags, trainFeatures, limitedNum: 0 }))
+            .map(row => row.start_train_code);
+    assert.deepEqual(await codes('G'), ['G1']);
+    assert.deepEqual(await codes('gtk'), ['G1', 'T2', 'K3']);
+    assert.deepEqual(await codes('S'), ['S5']);
+    assert.deepEqual(await codes('ZNV'), ['Z6', 'N7', 'V8']);
+    assert.deepEqual(await codes('O'), ['1234']);
+    assert.deepEqual(await codes('XGTKDCSZNVYO'), trains);
+    assert.deepEqual(await codes('', ['智能动车组']), ['G1', 'C4']);
+    assert.deepEqual(await codes('GTK', ['复兴号']), ['G1', 'T2']);
+    assert.deepEqual(await codes('GTK', ['复兴号', '静音车厢']), ['G1']);
+    assert.deepEqual(await codes('GTK', ['智能动车组', '动感号']), []);
+    assert.deepEqual(await codes('', ['动感号']), ['K3']);
+    assert.deepEqual(await codes('', ['温馨动卧', '支持选铺']), ['D9']);
+    assert.deepEqual(await codes('', ['老年优惠']), ['V8']);
+    await assert.rejects(codes('F'), /trainFilterFlags/);
+    await assert.rejects(codes('', ['高铁']), /trainFeatures/);
+});
+
+test('transfer: each leg must match both filters before limiting', async () => {
+    const wrongPrefix = trip();
+    const wrongFeature = trip();
+    const match = trip();
+    for (const row of [wrongPrefix, wrongFeature, match]) {
+        row.fullList[0].dw_flag = '#1#Q';
+        row.fullList[1].dw_flag = '#1#Q';
+    }
+    wrongPrefix.fullList[1].station_train_code = 'V1';
+    wrongFeature.fullList[1].dw_flag = '#1';
+    match.fullList[1].station_train_code = 'T2';
+    interlineRows = [wrongPrefix, wrongFeature, match];
+    const rows = await call('get-interline-tickets', {
+        trainFilterFlags: 'GTK', trainFeatures: ['复兴号', '静音车厢'], limitedNum: 1,
+    });
+    assert.deepEqual(rows[0].ticketList.map(leg => leg.start_train_code), ['G65', 'T2']);
+});
+
 test('transfer: keeps reading pages until enough qualifying results', async () => {
     const nonG = (train) => {
         const row = trip();

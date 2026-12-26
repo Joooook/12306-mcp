@@ -107,11 +107,11 @@ NAME_STATIONS: Record<string, { station_code: string; station_name: string }>
 ```
 用户查询 "后天北京到上海的高铁" - 大模型调用流程：
     ↓
-1. get-current-date() → "2024-01-15" (获取当前日期)
-2. 大模型理解后天日期 → "2024-01-17"
-3. get-station-code-of-citys("北京|上海") → {"北京": {"station_code": "BJP","station_name": "北京"}, "上海": {"station_code": "SHH","station_name": "上海"}}
+1. get-current-date() → "2026-12-26" (获取当前日期)
+2. 大模型理解后天日期 → "2026-12-28"
+3. 按乘车日期选高铁字头，2026-12-28 起使用 GTK，此前使用 G。
     ↓
-4. get-tickets(date: "2024-01-17", fromStation: "BJP", toStation: "SHH", trainFilterFlags: "G")
+4. get-tickets(date: "2026-12-28", fromStation: "北京", toStation: "上海", trainFilterFlags: "GTK")
     ↓
 5. 内部数据处理(参数验证, Cookie获取, API调用, 格式化输出文本)
     ↓

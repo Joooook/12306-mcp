@@ -170,53 +170,27 @@ const DW_FLAGS = [
     '动感号',
     '支持选铺',
     '老年优惠',
-];
+] as const;
 
-const TRAIN_FILTERS = {
-    //G(高铁/城际),D(动车),Z(直达特快),T(特快),K(快速),O(其他),F(复兴号),S(智能动车组)
-    G: (ticketInfo: TicketInfo | InterlineInfo) => {
-        return ticketInfo.start_train_code.startsWith('G') ||
-            ticketInfo.start_train_code.startsWith('C')
-            ? true
-            : false;
-    },
-    D: (ticketInfo: TicketInfo | InterlineInfo) => {
-        return ticketInfo.start_train_code.startsWith('D') ? true : false;
-    },
-    Z: (ticketInfo: TicketInfo | InterlineInfo) => {
-        return ticketInfo.start_train_code.startsWith('Z') ? true : false;
-    },
-    T: (ticketInfo: TicketInfo | InterlineInfo) => {
-        return ticketInfo.start_train_code.startsWith('T') ? true : false;
-    },
-    K: (ticketInfo: TicketInfo | InterlineInfo) => {
-        return ticketInfo.start_train_code.startsWith('K') ? true : false;
-    },
-    O: (ticketInfo: TicketInfo | InterlineInfo) => {
-        return TRAIN_FILTERS.G(ticketInfo) ||
-            TRAIN_FILTERS.D(ticketInfo) ||
-            TRAIN_FILTERS.Z(ticketInfo) ||
-            TRAIN_FILTERS.T(ticketInfo) ||
-            TRAIN_FILTERS.K(ticketInfo)
-            ? false
-            : true;
-    },
-    F: (ticketInfo: TicketInfo | InterlineInfo) => {
-        if ('dw_flag' in ticketInfo) {
-            return ticketInfo.dw_flag.includes('复兴号') ? true : false;
-        }
-        return ticketInfo.ticketList[0].dw_flag.includes('复兴号')
-            ? true
-            : false;
-    },
-    S: (ticketInfo: TicketInfo | InterlineInfo) => {
-        if ('dw_flag' in ticketInfo) {
-            return ticketInfo.dw_flag.includes('智能动车组') ? true : false;
-        }
-        return ticketInfo.ticketList[0].dw_flag.includes('智能动车组')
-            ? true
-            : false;
-    },
+const TRAIN_PREFIXES = 'XGTKDCSZNVY';
+const trainFilters = {
+    trainFilterFlags: z
+        .string()
+        .toUpperCase()
+        .regex(new RegExp(`^[${TRAIN_PREFIXES}O]*$`))
+        .max(TRAIN_PREFIXES.length + 1)
+        .default('')
+        .describe(
+            '按实际车次字头筛选，留空不限，多选匹配任一字头，中转每段都须匹配。' +
+            '2026-12-28 起查高铁用 GTK，此前用 G。G 仅匹配 G 字头，X 为预留高速字头。' +
+            'D 动集、C 城际、S 市郊、ZNV 普速、Y 旅游、O 其他。'
+        ),
+    trainFeatures: z
+        .array(z.enum(DW_FLAGS))
+        .default([])
+        .describe(
+            '按列车特色及服务筛选，留空不限。每段车次须符合字头条件并具备全部所选特色。'
+        ),
 };
 
 const TIME_COMPARETOR = {
@@ -507,6 +481,9 @@ function formatTicketsInfo(ticketsInfo: TicketInfo[]): string {
     ticketsInfo.forEach((ticketInfo) => {
         let infoStr = '';
         infoStr += `${ticketInfo.start_train_code} ${ticketInfo.from_station}(telecode:${ticketInfo.from_station_telecode}) -> ${ticketInfo.to_station}(telecode:${ticketInfo.to_station_telecode}) ${ticketInfo.start_time} -> ${ticketInfo.arrive_time} 历时：${ticketInfo.lishi}`;
+        if (ticketInfo.dw_flag.length > 0) {
+            infoStr += `\n- 特色: ${ticketInfo.dw_flag.join('、')}`;
+        }
         ticketInfo.prices.forEach((price) => {
             const ticketStatus = formatTicketStatus(price);
             infoStr += `\n- ${price.seat_name}: ${ticketStatus} ${formatPrice(price)}`;
@@ -561,41 +538,29 @@ function formatRouteStationsInfo(
 function filterTicketsInfo<T extends TicketInfo | InterlineInfo>(
     ticketsInfo: T[],
     trainFilterFlags: string,
+    trainFeatures: string[],
     earliestStartTime: number = 0,
     latestStartTime: number = 24,
     sortFlag: string = '',
     sortReverse: boolean = false,
     limitedNum: number = 0
 ): T[] {
-    let result: T[];
-    // FilterFlags过滤
-    if (trainFilterFlags.length === 0) {
-        result = ticketsInfo;
-    } else {
-        result = [];
-        for (const ticketInfo of ticketsInfo) {
-            for (const filter of trainFilterFlags) {
-                if (
-                    TRAIN_FILTERS[filter as keyof typeof TRAIN_FILTERS](
-                        ticketInfo
-                    )
-                ) {
-                    result.push(ticketInfo);
-                    break;
-                }
-            }
-        }
+    function matchesTrain(ticket: TicketInfo): boolean {
+        const prefix = ticket.start_train_code[0]?.toUpperCase();
+        const flag = prefix && TRAIN_PREFIXES.includes(prefix) ? prefix : 'O';
+        return (
+            (!trainFilterFlags || trainFilterFlags.includes(flag)) &&
+            trainFeatures.every(feature => ticket.dw_flag.includes(feature))
+        );
     }
-    // startTime 过滤
-    result = result.filter((ticketInfo) => {
-        const startTimeHour = parseInt(ticketInfo.start_time.split(':')[0], 10);
-        if (
-            startTimeHour >= earliestStartTime &&
-            startTimeHour < latestStartTime
-        ) {
-            return true;
-        }
-        return false;
+
+    const result = ticketsInfo.filter((ticket) => {
+        const hour = parseInt(ticket.start_time.split(':')[0], 10);
+        if (!(hour >= earliestStartTime && hour < latestStartTime)) return false;
+        if (!trainFilterFlags && !trainFeatures.length) return true;
+        return 'ticketList' in ticket
+            ? ticket.ticketList.every(matchesTrain)
+            : matchesTrain(ticket);
     });
 
     // sort排序
@@ -806,7 +771,8 @@ function extractPrices(
     return prices;
 }
 
-function extractDWFlags(dw_flag_str: string): string[] {
+function extractDWFlags(dw_flag_str?: string | null): string[] {
+    if (!dw_flag_str) return [];
     const dwFlagList = dw_flag_str.split('#');
     let result = [];
     if ('5' == dwFlagList[0]) {
@@ -825,10 +791,10 @@ function extractDWFlags(dw_flag_str: string): string[] {
     if (dwFlagList.length > 5 && 'D' == dwFlagList[5]) {
         result.push(DW_FLAGS[4]);
     }
-    if (dwFlagList.length > 6 && 'z' != dwFlagList[6]) {
+    if (dwFlagList[6] && dwFlagList[6] !== 'z') {
         result.push(DW_FLAGS[5]);
     }
-    if (dwFlagList.length > 7 && 'z' != dwFlagList[7]) {
+    if (dwFlagList[7] && dwFlagList[7] !== 'z') {
         result.push(DW_FLAGS[6]);
     }
     return result;
@@ -1101,15 +1067,7 @@ registerTool(
         toScope: stationScopeSchema.describe(
             '到达地范围：auto 城市名查全城、具体站名/站码精确匹配；exact 仅指定车站；city 整座城市。'
         ),
-        trainFilterFlags: z
-            .string()
-            .regex(/^[GDZTKOFS]*$/)
-            .max(8)
-            .optional()
-            .default('')
-            .describe(
-                '车次筛选条件，默认为空，即不筛选。支持多个标志同时筛选。例如用户说“高铁票”，则应使用 "G"。可选标志：[G(高铁/城际),D(动车),Z(直达特快),T(特快),K(快速),O(其他),F(复兴号),S(智能动车组)]'
-            ),
+        ...trainFilters,
         earliestStartTime: z
             .number()
             .min(0)
@@ -1162,6 +1120,7 @@ registerTool(
         fromScope,
         toScope,
         trainFilterFlags,
+        trainFeatures,
         earliestStartTime,
         latestStartTime,
         sortFlag,
@@ -1230,6 +1189,7 @@ registerTool(
         const filteredTicketsInfo = filterTicketsInfo<TicketInfo>(
             ticketsInfo,
             trainFilterFlags,
+            trainFeatures,
             earliestStartTime,
             latestStartTime,
             sortFlag,
@@ -1322,15 +1282,7 @@ registerTool(
             .optional()
             .default(false)
             .describe('是否显示无座车，默认不显示无座车。'),
-        trainFilterFlags: z
-            .string()
-            .regex(/^[GDZTKOFS]*$/)
-            .max(8)
-            .optional()
-            .default('')
-            .describe(
-                '车次筛选条件，默认为空。从以下标志中选取多个条件组合[G(高铁/城际),D(动车),Z(直达特快),T(特快),K(快速),O(其他),F(复兴号),S(智能动车组)]'
-            ),
+        ...trainFilters,
         earliestStartTime: z
             .number()
             .min(0)
@@ -1387,6 +1339,7 @@ registerTool(
         middleScope,
         showWZ,
         trainFilterFlags,
+        trainFeatures,
         earliestStartTime,
         latestStartTime,
         sortFlag,
@@ -1482,6 +1435,7 @@ registerTool(
             const qualifying = filterTicketsInfo<InterlineInfo>(
                 pageTickets,
                 trainFilterFlags,
+                trainFeatures,
                 earliestStartTime,
                 latestStartTime
             );
@@ -1513,6 +1467,7 @@ registerTool(
         const filteredInterlineTicketsInfo = filterTicketsInfo<InterlineInfo>(
             interlineTicketsInfo,
             '',
+            [],
             0,
             24,
             sortFlag,
