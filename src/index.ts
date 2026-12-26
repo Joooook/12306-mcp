@@ -19,7 +19,10 @@ import axios from 'axios';
 import { z } from 'zod';
 import { formatInTimeZone } from 'date-fns-tz';
 import { toolError, toolNotice } from './errors.js';
+import * as schema from './schemas.js';
 import {
+    DW_FLAGS,
+    TRAIN_PREFIXES,
     InterlineData,
     InterlineInfo,
     InterlineTicketData,
@@ -121,37 +124,6 @@ const SEAT_STOCK_FIELDS: Partial<Record<string, Extract<
     WZ: 'wz_num',
 };
 
-const DW_FLAGS = [
-    '智能动车组',
-    '复兴号',
-    '静音车厢',
-    '温馨动卧',
-    '动感号',
-    '支持选铺',
-    '老年优惠',
-] as const;
-
-const TRAIN_PREFIXES = 'XGTKDCSZNVY';
-const trainFilters = {
-    trainFilterFlags: z
-        .string()
-        .toUpperCase()
-        .regex(new RegExp(`^[${TRAIN_PREFIXES}O]*$`))
-        .max(TRAIN_PREFIXES.length + 1)
-        .default('')
-        .describe(
-            '按实际车次字头筛选，留空不限，多选匹配任一字头，中转每段都须匹配。' +
-            '2026-12-28 起查高铁用 GTK，此前用 G。G 仅匹配 G 字头，X 为预留高速字头。' +
-            'D 动集、C 城际、S 市郊、ZNV 普速、Y 旅游、O 其他。'
-        ),
-    trainFeatures: z
-        .array(z.enum(DW_FLAGS))
-        .default([])
-        .describe(
-            '按列车特色及服务筛选，留空不限。每段车次须符合字头条件并具备全部所选特色。'
-        ),
-};
-
 const TIME_COMPARETOR = {
     startTime: (
         ticketInfoA: TicketInfo | InterlineInfo,
@@ -248,8 +220,7 @@ async function getCookie() {
     }
 }
 
-type StationScope = 'auto' | 'exact' | 'city';
-const stationScopeSchema = z.enum(['auto', 'exact', 'city']).default('auto');
+type StationScope = z.infer<typeof schema.stationScope>;
 
 const stationIndex = lazyResource(async () => {
     const STATIONS = await getStations();
@@ -514,7 +485,7 @@ function filterTicketsInfo<T extends TicketInfo | InterlineInfo>(
     trainFeatures: string[],
     earliestStartTime: number = 0,
     latestStartTime: number = 24,
-    sortFlag: string = '',
+    sortFlag: z.infer<typeof schema.sortFlag> = '',
     sortReverse: boolean = false,
     limitedNum: number = 0
 ): T[] {
@@ -537,8 +508,8 @@ function filterTicketsInfo<T extends TicketInfo | InterlineInfo>(
     });
 
     // sort排序
-    if (Object.keys(TIME_COMPARETOR).includes(sortFlag)) {
-        result.sort(TIME_COMPARETOR[sortFlag as keyof typeof TIME_COMPARETOR]);
+    if (sortFlag) {
+        result.sort(TIME_COMPARETOR[sortFlag]);
         if (sortReverse) {
             result.reverse();
         }
@@ -772,6 +743,15 @@ function extractDWFlags(dw_flag_str?: string | null): string[] {
 
 function todayInShanghai(): string {
     return formatInTimeZone(new Date(), 'Asia/Shanghai', 'yyyy-MM-dd');
+}
+
+function validateTravelTime(date: string, earliest: number, latest: number) {
+    if (date < todayInShanghai()) {
+        return toolError('DATE_INVALID', '查询日期不能早于今天。');
+    }
+    if (earliest >= latest) {
+        return toolError('TIME_RANGE_INVALID', '最早出发时间必须小于最迟出发时间。');
+    }
 }
 
 function getPresaleHint(date: string): string | null {
@@ -1011,62 +991,19 @@ registerTool(
     'get-tickets',
     '查询12306余票信息。',
     {
-        date: z.iso.date()
-            .describe(
-                '查询日期，格式为 "yyyy-MM-dd"。如果用户提供的是相对日期（如“明天”），请务必先调用 `get-current-date` 接口获取当前日期，并计算出目标日期。'
-            ),
-        fromStation: z
-            .string()
-            .describe(
-                '出发地的中文名或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）'
-            ),
-        toStation: z
-            .string()
-            .describe(
-                '到达地的中文名或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）'
-            ),
-        fromScope: stationScopeSchema.describe(
-            '出发地范围：auto 城市名查全城、具体站名/站码精确匹配；exact 仅指定车站；city 整座城市。'
-        ),
-        toScope: stationScopeSchema.describe(
-            '到达地范围：auto 城市名查全城、具体站名/站码精确匹配；exact 仅指定车站；city 整座城市。'
-        ),
-        ...trainFilters,
-        earliestStartTime: z
-            .number()
-            .min(0)
-            .max(24)
-            .optional()
-            .default(0)
-            .describe('最早出发时间（0-24），默认为0。'),
-        latestStartTime: z
-            .number()
-            .min(0)
-            .max(24)
-            .optional()
-            .default(24)
-            .describe('最迟出发时间（0-24），默认为24。'),
-        sortFlag: z
-            .string()
-            .optional()
-            .default('')
-            .describe(
-                '排序方式，默认为空，即不排序。仅支持单一标识。可选标志：[startTime(出发时间从早到晚), arriveTime(抵达时间从早到晚), duration(历时从短到长)]'
-            ),
-        sortReverse: z
-            .boolean()
-            .optional()
-            .default(false)
-            .describe(
-                '是否逆向排序结果，默认为false。仅在设置了sortFlag时生效。'
-            ),
-        limitedNum: z
-            .number()
-            .min(0)
-            .optional()
-            .default(0)
-            .describe('返回的余票数量限制，默认为0，即不限制。'),
-        showDetailedPrice: z.boolean().optional().default(false).describe('是否在价格输出中包含铺位和折扣明细，默认为 false。'),
+        date: schema.date,
+        fromStation: schema.fromStation,
+        toStation: schema.toStation,
+        fromScope: schema.fromScope,
+        toScope: schema.toScope,
+        trainFilterFlags: schema.trainFilterFlags,
+        trainFeatures: schema.trainFeatures,
+        earliestStartTime: schema.earliestStartTime,
+        latestStartTime: schema.latestStartTime,
+        sortFlag: schema.sortFlag,
+        sortReverse: schema.sortReverse,
+        limitedNum: schema.limitedNum.default(0).describe('返回的余票数量限制，默认为0，即不限制。'),
+        showDetailedPrice: schema.showDetailedPrice,
         format: z
             .string()
             .toLowerCase()
@@ -1093,10 +1030,8 @@ registerTool(
         showDetailedPrice,
         format,
     }) => {
-        // 检查日期是否早于当前日期
-        if (date < todayInShanghai()) {
-            return toolError('DATE_INVALID', '查询日期不能早于今天。');
-        }
+        const timeError = validateTravelTime(date, earliestStartTime, latestStartTime);
+        if (timeError) return timeError;
         const { resolveStation } = await stationIndex.get();
         const from = resolveStation(fromStation, fromScope);
         const to = resolveStation(toStation, toScope);
@@ -1219,26 +1154,13 @@ registerTool(
     'get-interline-tickets',
     '查询12306中转余票信息。尚且只支持查询前十条。',
     {
-        date: z.iso.date()
-            .describe(
-                '查询日期，格式为 "yyyy-MM-dd"。如果用户提供的是相对日期（如“明天”），请务必先调用 `get-current-date` 接口获取当前日期，并计算出目标日期。'
-            ),
-        fromStation: z
-            .string()
-            .describe(
-                '出发地的中文名或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）'
-            ),
-        toStation: z
-            .string()
-            .describe(
-                '到达地的中文名或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）'
-            ),
-        fromScope: stationScopeSchema.describe('出发地范围：auto 城市名查全城、站名或站码精确匹配；exact 指定站；city 全城。'),
-        toScope: stationScopeSchema.describe('到达地范围：auto 城市名查全城、站名或站码精确匹配；exact 指定站；city 全城。'),
-        middleScope: stationScopeSchema.describe('中转范围：auto 按城市名或站点判断；exact 两段在指定站换乘；city 允许同城换站。'),
-        middleStation: z
-            .string()
-            .optional()
+        date: schema.date,
+        fromStation: schema.fromStation,
+        toStation: schema.toStation,
+        fromScope: schema.fromScope,
+        toScope: schema.toScope,
+        middleScope: schema.stationScope.describe('中转范围：auto 按城市名或站点判断；exact 两段在指定站换乘；city 允许同城换站。'),
+        middleStation: z.string().trim()
             .default('')
             .describe(
                 '中转地的中文或站点的 `station_code`（可通过 `get-station-code-by-names` 或 `get-station-code-of-citys` 接口查询得到）。该参数可选。'
@@ -1248,52 +1170,16 @@ registerTool(
             .optional()
             .default(false)
             .describe('是否显示无座车，默认不显示无座车。'),
-        ...trainFilters,
-        earliestStartTime: z
-            .number()
-            .min(0)
-            .max(24)
-            .optional()
-            .default(0)
-            .describe('最早出发时间（0-24），默认为0。'),
-        latestStartTime: z
-            .number()
-            .min(0)
-            .max(24)
-            .optional()
-            .default(24)
-            .describe('最迟出发时间（0-24），默认为24。'),
-        sortFlag: z
-            .string()
-            .optional()
-            .default('')
-            .describe(
-                '排序方式，默认为空，即不排序。仅支持单一标识。可选标志：[startTime(出发时间从早到晚), arriveTime(抵达时间从早到晚), duration(历时从短到长)]'
-            ),
-        sortReverse: z
-            .boolean()
-            .optional()
-            .default(false)
-            .describe(
-                '是否逆向排序结果，默认为false。仅在设置了sortFlag时生效。'
-            ),
-        limitedNum: z
-            .number()
-            .min(1)
-            .optional()
-            .default(10)
-            .describe('返回的中转余票数量限制，默认为10。'),
+        trainFilterFlags: schema.trainFilterFlags,
+        trainFeatures: schema.trainFeatures,
+        earliestStartTime: schema.earliestStartTime,
+        latestStartTime: schema.latestStartTime,
+        sortFlag: schema.sortFlag,
+        sortReverse: schema.sortReverse,
+        limitedNum: schema.limitedNum.min(1).default(10).describe('返回的中转余票数量限制，默认为10。'),
         maxPages: z.number().int().min(1).max(10).optional().default(3).describe('中转查询最多读取页数，默认为3，最大为10。'),
-        showDetailedPrice: z.boolean().optional().default(false).describe('是否在价格输出中包含铺位和折扣明细，默认为 false。'),
-        format: z
-            .string()
-            .toLowerCase()
-            .regex(/^(text|json)$/)
-            .default('text')
-            .optional()
-            .describe(
-                '返回结果格式，默认为text，建议使用text。可选标志：[text, json]'
-            ),
+        showDetailedPrice: schema.showDetailedPrice,
+        format: schema.textOrJson,
     },
     async ({
         date,
@@ -1315,10 +1201,8 @@ registerTool(
         showDetailedPrice,
         format,
     }) => {
-        // 检查日期是否早于当前日期
-        if (date < todayInShanghai()) {
-            return toolError('DATE_INVALID', '查询日期不能早于今天。');
-        }
+        const timeError = validateTravelTime(date, earliestStartTime, latestStartTime);
+        if (timeError) return timeError;
         const { resolveStation } = await stationIndex.get();
         const from = resolveStation(fromStation, fromScope);
         const to = resolveStation(toStation, toScope);
@@ -1335,7 +1219,6 @@ registerTool(
 
         const interlineTicketsInfo: InterlineInfo[] = [];
         const seenTrips = new Set<string>();
-        const sortRequested = Object.hasOwn(TIME_COMPARETOR, sortFlag);
         const queryParams = new URLSearchParams({
             train_date: date,
             from_station_telecode: from.queryCode,
@@ -1427,7 +1310,7 @@ registerTool(
             ) {
                 break;
             }
-            if (!sortRequested && interlineTicketsInfo.length >= limitedNum) break;
+            if (!sortFlag && interlineTicketsInfo.length >= limitedNum) break;
             queryParams.set('result_index', String(result_index));
         }
         // 请求和查询都没问题
@@ -1485,19 +1368,11 @@ registerTool(
         trainCode: z
             .string()
             .describe('要查询的车次 `train_code`，例如"G1033"。'),
-        departDate: z.iso.date()
+        departDate: schema.date
             .describe(
                 '列车出发的日期 (格式: yyyy-MM-dd)。如果用户提供的是相对日期，请务必先调用 `get-current-date` 解析。'
             ),
-        format: z
-            .string()
-            .toLowerCase()
-            .regex(/^(text|json)$/)
-            .default('text')
-            .optional()
-            .describe(
-                '返回结果格式，默认为text，建议使用text。可选标志：[text, json]'
-            ),
+        format: schema.textOrJson,
     },
     async ({ trainCode, departDate, format }) => {
         const searchParams = new URLSearchParams({

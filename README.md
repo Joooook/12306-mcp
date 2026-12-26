@@ -149,8 +149,10 @@ docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0
 
 - `showDetailedPrice`：直达和中转查询都支持，默认为 `false`。设为 `true` 时，价格中附带铺位价格和折扣明细。
 - `maxPages`：仅用于中转查询，默认为 `3`，取值范围为 `1-10`，控制最多读取的上游分页数。
-- `limitedNum`：控制返回数量；直达查询默认不限制，中转查询默认为 `10`。
-- `earliestStartTime` / `latestStartTime`：按小时筛选出发时间，范围为 `0-24`，上限不包含在结果中。
+- `sortFlag` 可选 `startTime`、`arriveTime` 或 `duration`，留空时保留原始顺序。
+- `limitedNum` 必须为整数。直达查询默认为 `0`，表示不限制数量。中转查询最少为 `1`，默认为 `10`。
+- `earliestStartTime` 和 `latestStartTime` 使用 `0-24` 的整数小时，起始时间必须早于结束时间。例如 `8` 到 `12` 包含 08:00，不包含 12:00。
+- `fromStation`、`toStation` 和 `middleStation` 会自动去除首尾空白。出发地和到达地不能为空。
 
 ## <div align="center">📚Documentation</div>
 

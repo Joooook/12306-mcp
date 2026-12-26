@@ -1,4 +1,16 @@
 #!/usr/bin/env node
+export const DW_FLAGS = [
+    '智能动车组',
+    '复兴号',
+    '静音车厢',
+    '温馨动卧',
+    '动感号',
+    '支持选铺',
+    '老年优惠',
+] as const;
+
+export const TRAIN_PREFIXES = 'XGTKDCSZNVY';
+
 export type TicketData = {
     secret_Sstr: string;
     button_text_info: string;

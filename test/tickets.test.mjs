@@ -120,6 +120,25 @@ test('reject invalid calendar dates and past ticket dates before network access'
     assert.equal(fetch.mock.callCount(), 0);
 });
 
+test('ticket tools reject invalid options before network access', async () => {
+    for (const name of ['get-tickets', 'get-interline-tickets']) {
+        for (const [key, value] of [
+            ['sortFlag', 'price'], ['limitedNum', 1.5], ['limitedNum', -1],
+            ['earliestStartTime', 8.5], ['latestStartTime', 12.5],
+            ['earliestStartTime', -1], ['latestStartTime', 25],
+            ['fromStation', '  '], ['toStation', '  '],
+        ]) {
+            await assert.rejects(call(name, { [key]: value }), new RegExp(key));
+        }
+        for (const end of [8, 20]) {
+            await assert.rejects(call(name, { earliestStartTime: 20, latestStartTime: end }), /TIME_RANGE_INVALID/);
+        }
+    }
+    await assert.rejects(call('get-interline-tickets', { limitedNum: 0 }), /limitedNum/);
+    assert.equal(axios.get.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('station tools and resource retry an empty download and share the index', async () => {
     const lookup = () => rpc('tools/call', {
         name: 'get-station-by-telecode', arguments: { stationTelecode: 'VNP' },
@@ -408,6 +427,14 @@ test('transfer: keeps reading pages until enough qualifying results', async () =
     }
 });
 
+test('direct: trim station inputs and apply integer hour bounds before sorting', async () => {
+    const options = { fromStation: ' 北京南 ', toStation: ' AOH ', sortFlag: 'duration', limitedNum: 0 };
+    const rows = await call('get-tickets', options);
+    assert.deepEqual(rows.map(row => row.start_train_code), ['G3', 'G2']);
+    const early = await call('get-tickets', { ...options, earliestStartTime: 0, latestStartTime: 23 });
+    assert.deepEqual(early.map(row => row.start_train_code), ['G2']);
+});
+
 test('direct: filters actual station codes before sorting and limiting', async () => {
     const [first] = await call('get-tickets', { limitedNum: 1 });
     assert.equal(first.start_train_code, 'G2');
@@ -444,7 +471,7 @@ test('transfer: check all four stations before limiting', async () => {
     interlineRows = [
         { fullList: [] }, trip('FTP'), trip('VNP', 'SHH'), wrongArrival, wrongDeparture, trip(),
     ];
-    const rows = await call('get-interline-tickets', { middleStation: '南京南', limitedNum: 1 });
+    const rows = await call('get-interline-tickets', { middleStation: ' 南京南 ', limitedNum: 1 });
     assert.equal(rows.length, 1);
     assert.equal(rows[0].same_station, true);
     assert.deepEqual(rows[0].ticketList.map(t => [t.from_station_telecode, t.to_station_telecode]),
