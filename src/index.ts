@@ -42,66 +42,26 @@ const SEARCH_API_BASE = 'https://search.12306.cn';
 const WEB_URL = 'https://www.12306.cn/index/';
 const LCQUERY_INIT_URL = 'https://kyfw.12306.cn/otn/lcQuery/init';
 const TICKETS_QUERY_INIT_URL = 'https://kyfw.12306.cn/otn/leftTicket/init';
-const LCQUERY_PATH = await getLCQueryPath();
-const TICKETS_QUERY_PATH = await getTicketQueryPath();
-const STATIONS: Record<string, StationData> = await getStations(); //以Code为键
-const CITY_STATIONS: Record<
-    string,
-    { station_code: string; station_name: string }[]
-> = (() => {
-    const result: Record<
-        string,
-        { station_code: string; station_name: string }[]
-    > = {};
-    for (const station of Object.values(STATIONS)) {
-        const city = station.city;
-        if (!result[city]) {
-            result[city] = [];
-        }
-        result[city].push({
-            station_code: station.station_code,
-            station_name: station.station_name,
-        });
-    }
-    return result;
-})(); //以城市名名为键，位于该城市的的所有Station列表的记录
 
-const CITY_CODES: Record<
-    string,
-    { station_code: string; station_name: string }
-> = (() => {
-    const result: Record<
-        string,
-        { station_code: string; station_name: string }
-    > = {};
-    for (const [city, stations] of Object.entries(CITY_STATIONS)) {
-        for (const station of stations) {
-            if (station.station_name == city) {
-                result[city] = station;
-                break;
-            }
-        }
-    }
-    return result;
-})(); //以城市名名为键的Station记录
+// 并发调用共享首次加载，失败后由下一次调用重试。
+function lazyResource<T>(load: () => Promise<T>) {
+    let cached: Promise<T> | undefined;
+    return {
+        get() {
+            return cached ??= load().catch(error => {
+                cached = undefined;
+                throw error;
+            });
+        },
+        invalidate(used: Promise<T>) {
+            // 较早的请求失败时，不清除其他请求刚刷新的地址。
+            if (cached === used) cached = undefined;
+        },
+    };
+}
 
-const NAME_STATIONS: Record<
-    string,
-    { station_code: string; station_name: string }
-> = (() => {
-    const result: Record<
-        string,
-        { station_code: string; station_name: string }
-    > = {};
-    for (const station of Object.values(STATIONS)) {
-        const station_name = station.station_name;
-        result[station_name] = {
-            station_code: station.station_code,
-            station_name: station.station_name,
-        };
-    }
-    return result;
-})(); //以车站名为键的Station记录
+const directPath = lazyResource(getTicketQueryPath);
+const interlinePath = lazyResource(getLCQueryPath);
 
 const SEAT_NAMES: Record<string, string> = {
     A: '高级动卧',
@@ -289,63 +249,79 @@ async function getCookie() {
     }
 }
 
-function parseStationCode(station: string): string | null {
-    // 判断fromStation和toStation是中文名还是station_code，如果是中文名则转换为station_code，如果转换失败则fromStation或toStation置为null
-    const regex = /^[A-Z]+$/;
-    if (regex.test(station) && Object.hasOwn(STATIONS, station)) {
-        return station;
-    }
-    if (Object.hasOwn(NAME_STATIONS, station)) {
-        return NAME_STATIONS[station].station_code;
-    }
-    const normalizedName = station.endsWith('站')
-        ? station.substring(0, station.length - 1)
-        : station;
-    if (Object.hasOwn(NAME_STATIONS, normalizedName)) {
-        return NAME_STATIONS[normalizedName].station_code;
-    }
-    return null;
-}
-
 type StationScope = 'auto' | 'exact' | 'city';
 const stationScopeSchema = z.enum(['auto', 'exact', 'city']).default('auto');
 
-function resolveStation(
-    station: string,
-    scope: StationScope
-): { queryCode: string; matches: (actual: string) => boolean } | null {
-    const code = parseStationCode(station);
-    const hasStationSuffix = station.endsWith('站');
-    const name = hasStationSuffix
-        ? station.substring(0, station.length - 1)
-        : station;
-    const isCityName = Object.hasOwn(CITY_STATIONS, name);
-    const city =
-        scope === 'auto'
-            ? isCityName && !hasStationSuffix
-                ? name
-                : undefined
-            : scope === 'city'
-              ? isCityName
-                  ? name
-                  : code === null
-                    ? name
-                    : STATIONS[code].city
-              : undefined;
-    if (city !== undefined && Object.hasOwn(CITY_STATIONS, city)) {
-        const stations = CITY_STATIONS[city];
-        const representative = Object.hasOwn(CITY_CODES, city)
-            ? CITY_CODES[city].station_code
-            : undefined;
-        return {
-            queryCode: representative ?? code ?? stations[0].station_code,
-            matches: (actual) => stations.some((s) => s.station_code === actual),
-        };
+const stationIndex = lazyResource(async () => {
+    const STATIONS = await getStations();
+    type Summary = Pick<StationData, 'station_code' | 'station_name'>;
+    const CITY_STATIONS: Record<string, Summary[]> = Object.create(null);
+    const CITY_CODES: Record<string, Summary> = Object.create(null);
+    const NAME_STATIONS: Record<string, Summary> = Object.create(null);
+    for (const { station_code, station_name, city } of Object.values(STATIONS)) {
+        const entry = { station_code, station_name };
+        CITY_STATIONS[city] ??= [];
+        CITY_STATIONS[city].push(entry);
+        if (station_name === city) CITY_CODES[city] ??= entry;
+        NAME_STATIONS[station_name] = entry;
     }
-    return code === null
-        ? null
-        : { queryCode: code, matches: (actual) => actual === code };
-}
+
+    function parseStationCode(station: string): string | null {
+        const regex = /^[A-Z]+$/;
+        if (regex.test(station) && Object.hasOwn(STATIONS, station)) {
+            return station;
+        }
+        if (Object.hasOwn(NAME_STATIONS, station)) {
+            return NAME_STATIONS[station].station_code;
+        }
+        const normalizedName = station.endsWith('站')
+            ? station.substring(0, station.length - 1)
+            : station;
+        if (Object.hasOwn(NAME_STATIONS, normalizedName)) {
+            return NAME_STATIONS[normalizedName].station_code;
+        }
+        return null;
+    }
+
+    function resolveStation(
+        station: string,
+        scope: StationScope
+    ): { queryCode: string; matches: (actual: string) => boolean } | null {
+        const code = parseStationCode(station);
+        const hasStationSuffix = station.endsWith('站');
+        const name = hasStationSuffix
+            ? station.substring(0, station.length - 1)
+            : station;
+        const isCityName = Object.hasOwn(CITY_STATIONS, name);
+        const city =
+            scope === 'auto'
+                ? isCityName && !hasStationSuffix
+                    ? name
+                    : undefined
+                : scope === 'city'
+                  ? isCityName
+                      ? name
+                      : code === null
+                        ? name
+                        : STATIONS[code].city
+                  : undefined;
+        if (city !== undefined && Object.hasOwn(CITY_STATIONS, city)) {
+            const stations = CITY_STATIONS[city];
+            const representative = Object.hasOwn(CITY_CODES, city)
+                ? CITY_CODES[city].station_code
+                : undefined;
+            return {
+                queryCode: representative ?? code ?? stations[0].station_code,
+                matches: (actual) => stations.some((s) => s.station_code === actual),
+            };
+        }
+        return code === null
+            ? null
+            : { queryCode: code, matches: (actual) => actual === code };
+    }
+
+    return { STATIONS, CITY_STATIONS, CITY_CODES, NAME_STATIONS, resolveStation };
+});
 
 function parseRouteStationsData(rawData: Object[]): RouteStationData[] {
     const result: RouteStationData[] = [];
@@ -682,7 +658,7 @@ function parseStationsData(rawData: string): Record<string, StationData> {
         StationDataKeys.forEach((key, index) => {
             station[key] = group[index];
         });
-        if (!station.station_code) {
+        if (!station.station_code || !station.station_name) {
             continue;
         }
         result[station.station_code!] = station as StationData;
@@ -923,7 +899,7 @@ registerServerFeature((target) => {
             mimeType: 'application/json',
         },
         async (uri) => ({
-            contents: [{ uri: uri.href, text: JSON.stringify(STATIONS) }],
+            contents: [{ uri: uri.href, text: JSON.stringify((await stationIndex.get()).STATIONS) }],
         })
     );
 });
@@ -954,6 +930,7 @@ registerTool(
         city: z.string().describe('中文城市名称，例如："北京", "上海"'),
     },
     async ({ city }) => {
+        const { CITY_STATIONS } = await stationIndex.get();
         if (!Object.hasOwn(CITY_STATIONS, city)) {
             return toolError('CITY_NOT_FOUND', '未找到该城市。');
         }
@@ -976,6 +953,7 @@ registerTool(
             ),
     },
     async ({ citys }) => {
+        const { CITY_CODES } = await stationIndex.get();
         let result: Record<string, object> = {};
         for (const city of citys.split('|')) {
             if (!Object.hasOwn(CITY_CODES, city)) {
@@ -1001,6 +979,7 @@ registerTool(
             ),
     },
     async ({ stationNames }) => {
+        const { NAME_STATIONS } = await stationIndex.get();
         let result: Record<string, object> = {};
         for (let stationName of stationNames.split('|')) {
             stationName = stationName.endsWith('站')
@@ -1027,6 +1006,7 @@ registerTool(
             .describe('车站的 `station_telecode` (3位字母编码)'),
     },
     async ({ stationTelecode }) => {
+        const { STATIONS } = await stationIndex.get();
         if (!Object.hasOwn(STATIONS, stationTelecode)) {
             return toolError('STATION_NOT_FOUND', '未找到该车站。');
         }
@@ -1133,6 +1113,7 @@ registerTool(
         if (!checkDate(date)) {
             return toolError('DATE_INVALID', '查询日期不能早于今天。');
         }
+        const { resolveStation } = await stationIndex.get();
         const from = resolveStation(fromStation, fromScope);
         const to = resolveStation(toStation, toScope);
         if (from === null || to === null) {
@@ -1144,7 +1125,8 @@ registerTool(
             'leftTicketDTO.to_station': to.queryCode,
             purpose_codes: 'ADULT',
         });
-        const queryUrl = `${API_BASE}/otn/${TICKETS_QUERY_PATH}`;
+        const path = directPath.get();
+        const queryUrl = `${API_BASE}/otn/${await path}`;
         const cookies = await getCookie();
         if (cookies == null || Object.entries(cookies).length === 0) {
             return toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
@@ -1155,6 +1137,7 @@ registerTool(
             { Cookie: formatCookies(cookies) }
         );
         if (queryResponse === null || queryResponse === undefined) {
+            directPath.invalidate(path);
             return toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。');
         }
         if (
@@ -1162,6 +1145,7 @@ registerTool(
             (queryResponse.data.result.length > 0 && !queryResponse.data.map)
         ) {
             const hint = getPresaleHint(date);
+            if (!hint) directPath.invalidate(path);
             return hint
                 ? toolNotice('PRESALE_HINT', hint)
                 : toolError('TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。');
@@ -1353,13 +1337,15 @@ registerTool(
         if (!checkDate(date)) {
             return toolError('DATE_INVALID', '查询日期不能早于今天。');
         }
+        const { resolveStation } = await stationIndex.get();
         const from = resolveStation(fromStation, fromScope);
         const to = resolveStation(toStation, toScope);
         const middle = middleStation ? resolveStation(middleStation, middleScope) : null;
         if (!from || !to || (middleStation && !middle)) {
             return toolError('TRANSFER_STATION_NOT_FOUND', '未找到出发站、到达站或中转站。');
         }
-        const queryUrl = `${API_BASE}${LCQUERY_PATH}`;
+        const path = interlinePath.get();
+        const queryUrl = `${API_BASE}${await path}`;
         const cookies = await getCookie();
         if (cookies == null || Object.entries(cookies).length === 0) {
             return toolError('COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
@@ -1389,6 +1375,7 @@ registerTool(
                 );
             // 处理请求错误
             if (queryResponse === null || queryResponse === undefined) {
+                interlinePath.invalidate(path);
                 if (interlineTicketsInfo.length > 0) {
                     break;
                 }
@@ -1396,11 +1383,10 @@ registerTool(
             }
             // 请求成功，但查询有误
             const data = queryResponse.data;
-            if (
-                typeof data === 'string' ||
-                data?.flag === false ||
-                !Array.isArray(data?.middleList)
-            ) {
+            const invalidPage = typeof data === 'string' || !Array.isArray(data?.middleList);
+            if (invalidPage || data?.flag === false) {
+                const hint = getPresaleHint(date);
+                if (!hint && invalidPage) interlinePath.invalidate(path);
                 if (interlineTicketsInfo.length > 0) {
                     break;
                 }
@@ -1409,7 +1395,6 @@ registerTool(
                         ? data.message.trim()
                         : '';
                 const errorMessage = pageMessage || queryResponse.errorMsg;
-                const hint = getPresaleHint(date);
                 return hint
                     ? toolNotice('PRESALE_HINT', hint)
                     : toolNotice('NO_INTERLINE_RESULTS', '未查询到符合条件的中转方案。', errorMessage);
@@ -1593,7 +1578,7 @@ registerTool(
 
 async function getStations(): Promise<Record<string, StationData>> {
     const html = await make12306Request<string>(WEB_URL);
-    if (html == null) {
+    if (typeof html !== 'string') {
         throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。').content[0].text);
     }
     const match = html.match('.(/script/core/common/station_name.+?.js)');
@@ -1604,22 +1589,25 @@ async function getStations(): Promise<Record<string, StationData>> {
     const stationNameJS = await make12306Request<string>(
         new URL(stationNameJSFilePath, WEB_URL)
     );
-    if (stationNameJS == null) {
+    if (typeof stationNameJS !== 'string') {
         throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
     }
-    const rawData = stationNameJS.replace('var station_names =\'', '').replace('\';', '');
+    const rawData = stationNameJS.match(/\bstation_names\s*=\s*['"]([^'"]+)['"]/)?.[1] ?? '';
     const stationsData = parseStationsData(rawData);
+    if (Object.keys(stationsData).length === 0) {
+        throw new Error(toolError('STATION_DATA_INVALID', '未获取到有效车站数据，请稍后重试。').content[0].text);
+    }
     return stationsData;
 }
 
 async function getTicketQueryPath(): Promise<string> {
     const html = await make12306Request<string>(TICKETS_QUERY_INIT_URL, new URLSearchParams());
-    if (html == null) {
+    if (typeof html !== 'string') {
         throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。').content[0].text);
     }
-    const match = html.match(/ var CLeftTicketUrl = '(.+?)'/);
+    const match = html.match(/\bvar\s+CLeftTicketUrl\s*=\s*['"]([^'"\s]+)['"]/);
     if (match == null) {
-        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
+        throw new Error(toolError('QUERY_PATH_FAILED', '获取直达查询地址失败，请稍后重试。').content[0].text);
     }
     return match[1];
 }
@@ -1630,12 +1618,12 @@ async function getLCQueryPath(): Promise<string> {
             "Accept-Language": "zh-CN,zh;q=0.9,zh-TW;q=0.8,zh-HK;q=0.7,en-US;q=0.6,en;q=0.5"
         }
     );
-    if (html == null) {
+    if (typeof html !== 'string') {
         throw new Error(toolError('INIT_WEB_PAGE_FAILED', '获取 12306 网页失败。').content[0].text);
     }
-    const match = html.match(/ var lc_search_url = '(.+?)'/);
+    const match = html.match(/\bvar\s+lc_search_url\s*=\s*['"]([^'"\s]+)['"]/);
     if (match == null) {
-        throw new Error(toolError('STATION_DATA_JS_FAILED', '获取车站数据脚本失败。').content[0].text);
+        throw new Error(toolError('QUERY_PATH_FAILED', '获取中转查询地址失败，请稍后重试。').content[0].text);
     }
     return match[1];
 }
@@ -1791,8 +1779,6 @@ async function startMcpHttpServer({
     console.error(`12306 MCP Server running on SSE ${baseUrl}${SSE_PATH}`);
 }
 
-async function init() {}
-
 program
     .name('mcp-server-12306')
     .description('MCP server for 12306')
@@ -1812,7 +1798,6 @@ program
     )
     .action(async (options) => {
         try {
-            await init();
             if (options.port || options.host) {
                 await startMcpHttpServer({
                     host: options.host,

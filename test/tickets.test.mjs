@@ -97,6 +97,50 @@ async function call(name, overrides = {}) {
     return JSON.parse(result.content[0].text);
 }
 
+test('startup, discovery and current date work offline', async () => {
+    await rpc('tools/list', {});
+    await rpc('resources/list', {});
+    const today = await rpc('tools/call', { name: 'get-current-date', arguments: {} });
+    assert.match(today.content[0].text, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(axios.get.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('station tools and resource retry an empty download and share the index', async () => {
+    const lookup = () => rpc('tools/call', {
+        name: 'get-station-by-telecode', arguments: { stationTelecode: 'VNP' },
+    });
+    // The homepage is requested before the station script.
+    axios.get.mock.mockImplementationOnce(async () => ({ data: "var station_names ='';" }), 1);
+    const failed = await lookup();
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /STATION_DATA_INVALID/);
+    const [station, resource] = await Promise.all([lookup(), rpc('resources/read', { uri: 'data://all-stations' })]);
+    assert.equal(JSON.parse(station.content[0].text).station_name, '北京南');
+    assert.equal(JSON.parse(resource.contents[0].text).VNP.station_name, '北京南');
+    assert.equal(axios.get.mock.callCount(), 4);
+});
+
+test('ticket tools share only their own query path and reload it on failure', async () => {
+    await rpc('resources/read', { uri: 'data://all-stations' });
+    for (const [name, init, query] of [
+        ['get-tickets', '/otn/leftTicket/init', '/otn/leftTicket/query'],
+        ['get-interline-tickets', '/otn/lcQuery/init', '/lcquery/queryG'],
+    ]) {
+        axios.get.mock.mockImplementationOnce(async () => ({ data: 'invalid page' }));
+        await assert.rejects(call(name), /QUERY_PATH_FAILED/);
+        const start = axios.get.mock.callCount();
+        const cookies = fetch.mock.callCount();
+        await Promise.all([call(name), call(name)]);
+        assert.equal(fetch.mock.callCount() - cookies, 2);
+        axios.get.mock.mockImplementationOnce(async () => ({ data: null }));
+        await assert.rejects(call(name), /REQUEST_FAILED/);
+        await call(name);
+        const paths = axios.get.mock.calls.slice(start).map(req => new URL(req.arguments[0]).pathname);
+        assert.deepEqual(paths, [init, query, query, query, init, query]);
+    }
+});
+
 test('ticket formats ignore case and CSV keeps the prices in one column', async () => {
     assert.equal((await call('get-tickets', { format: 'JSON', limitedNum: 1 }))[0].start_train_code, 'G2');
     assert.deepEqual(await call('get-interline-tickets', { format: 'JSON' }), []);

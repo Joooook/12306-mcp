@@ -1,10 +1,12 @@
 # 12306-MCP 服务 原理
 
-## 1. 启动初始化
+## 1. 启动与按需加载
+
+服务启动、MCP 握手、列出工具和资源、获取当前日期均无需访问 12306。车站索引、直达查询地址和中转查询地址分别在首次使用时加载，在进程内缓存。并发请求共享同一次加载，加载失败后，下次使用时重试。
 
 ### 1.1 车站数据加载
 
-服务启动时通过 `getStations()` 函数从 12306 API 获取全国车站信息，构建四个核心索引：
+首次查询车站或余票、读取 `data://all-stations` 资源时，服务通过 `getStations()` 获取全国车站信息并构建四个索引。
 
 **具体流程：**
 1. 访问 12306 首页 (https://www.12306.cn/index/)
@@ -31,7 +33,7 @@ STATIONS: Record<string, StationData>
 
 
 //  2. 城市名 ->  车站id 和 站名 (可能一个城市多个站)
-CITY_STATIONS: Record<string, { station_code: string; station_name: string }> 
+CITY_STATIONS: Record<string, { station_code: string; station_name: string }[]>
 
 // "北京": [{"station_code": "AAA","station_name": "北京北"},{"station_code": "BBB","station_name": "京东"},...]
 
@@ -46,6 +48,10 @@ NAME_STATIONS: Record<string, { station_code: string; station_name: string }>
 // "北京北":{"station_code":"AAA","station_name":"北京北"}
 
 ```
+
+### 1.2 余票查询地址
+
+直达和中转查询各自从对应的初始化页面提取地址。余票请求失败时，服务清除对应的地址缓存，下次查询时重新获取。每次查询仍实时获取 Cookie 和余票数据。
 
 ## 2. MCP tools
 
@@ -81,7 +87,7 @@ NAME_STATIONS: Record<string, { station_code: string; station_name: string }>
   - 输入：出发日期、出发站id、到达站id、车次类型筛选
   - 参数处理：检查日期不早于当前日期，验证车站id存在性, 构造请求入参
   - Cookie 处理：先获取 12306 Cookie 用于身份验证
-  - API 调用：访问 `/otn/leftTicket/query` 接口
+  - API 调用：从 `/otn/leftTicket/init` 获取 `CLeftTicketUrl`，在 `/otn/` 下查询
   - 数据处理, 车次类型筛选
   - 返回格式化数据
 
@@ -89,7 +95,7 @@ NAME_STATIONS: Record<string, { station_code: string; station_name: string }>
   - 输入：出发站id、到达站id、中转站id、是否显示无座、车次类型筛选
   - 参数处理：检查日期不早于当前日期，验证车站id存在性, 构造请求入参
   - Cookie 处理：先获取 12306 Cookie 用于身份验证
-  - API 调用：访问 `/lcquery/queryU` 接口
+  - API 调用：从 `/otn/lcQuery/init` 获取 `lc_search_url` 并查询
   - 数据处理, 车次类型筛选
   - 返回格式化数据
 
