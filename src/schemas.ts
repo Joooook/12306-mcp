@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DW_FLAGS, TRAIN_PREFIXES } from './types.js';
+import { DW_FLAGS, TRAIN_PREFIXES } from './consts.js';
 
 export const date = z.iso.date().describe(
     '查询日期，格式为 "yyyy-MM-dd"。如果用户提供的是相对日期（如“明天”），请务必先调用 `get-current-date` 接口获取当前日期，并计算出目标日期。'

@@ -19,11 +19,10 @@ import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import axios from 'axios';
 import { z } from 'zod';
 import { formatInTimeZone } from 'date-fns-tz';
-import { toolError, toolNotice } from './errors.js';
+import { logRequestError, toolError, toolNotice } from './errors.js';
 import * as schema from './schemas.js';
+import { DW_FLAGS, TRAIN_PREFIXES, SEAT_NAMES, SEAT_STOCK_FIELDS } from './consts.js';
 import {
-    DW_FLAGS,
-    TRAIN_PREFIXES,
     InterlineData,
     InterlineInfo,
     InterlineTicketData,
@@ -65,65 +64,6 @@ function lazyResource<T>(load: () => Promise<T>) {
 
 const directPath = lazyResource(getTicketQueryPath);
 const interlinePath = lazyResource(getLCQueryPath);
-
-const SEAT_NAMES: Record<string, string> = {
-    A: '高级动卧',
-    B: '混编硬座',
-    C: '混编硬卧',
-    D: '优选一等座',
-    E: '特等软座',
-    F: '动卧',
-    G: '二人软包',
-    H: '一人软包',
-    I: '一等卧',
-    J: '二等卧',
-    K: '混编软座',
-    L: '混编软卧',
-    M: '一等座',
-    O: '二等座',
-    P: '特等座',
-    Q: '多功能座',
-    S: '二等包座',
-    '0': '棚车',
-    '1': '硬座',
-    '2': '软座',
-    '3': '硬卧',
-    '4': '软卧',
-    '5': '包厢硬卧',
-    '6': '高级软卧',
-    '7': '一等软座',
-    '8': '二等软座',
-    '9': '商务座',
-    W: '无座',
-    A1: '下铺', A3: '上铺', F1: '下铺', F3: '上铺',
-    H1: '下铺', H3: '上铺', I1: '下铺', I3: '上铺',
-    J1: '下铺', J2: '中铺', J3: '上铺',
-    '31': '下铺', '32': '中铺', '33': '上铺',
-    '41': '下铺', '43': '上铺', '61': '下铺', '63': '上铺',
-};
-
-const SEAT_STOCK_FIELDS: Partial<Record<string, Extract<
-    keyof (TicketData | InterlineTicketData),
-    `${string}_num`
->>> = {
-    '9': 'swz_num',
-    P: 'tz_num',
-    M: 'zy_num',
-    D: 'gg_num',
-    O: 'ze_num',
-    S: 'ze_num',
-    '6': 'gr_num',
-    A: 'gr_num',
-    '4': 'rw_num',
-    I: 'rw_num',
-    F: 'srrb_num',
-    '3': 'yw_num',
-    J: 'yw_num',
-    '2': 'rz_num',
-    '1': 'yz_num',
-    W: 'wz_num',
-    WZ: 'wz_num',
-};
 
 const TIME_COMPARETOR = {
     startTime: (
@@ -216,12 +156,10 @@ async function getCookie() {
         }
         return null;
     } catch (error) {
-        console.error('Error making 12306 request:', error);
+        logRequestError('12306 cookie request failed', error);
         return null;
     }
 }
-
-type StationScope = z.infer<typeof schema.stationScope>;
 
 const stationIndex = lazyResource(async () => {
     const STATIONS = await getStations();
@@ -256,7 +194,7 @@ const stationIndex = lazyResource(async () => {
 
     function resolveStation(
         station: string,
-        scope: StationScope
+        scope: z.infer<typeof schema.stationScope>
     ): { queryCode: string; matches: (actual: string) => boolean } | null {
         const code = parseStationCode(station);
         const hasStationSuffix = station.endsWith('站');
@@ -777,7 +715,7 @@ async function make12306Request<T>(
         });
         return (await response.data) as T;
     } catch (error) {
-        console.error('Error making 12306 request:', error);
+        logRequestError('12306 request failed', error);
         return null;
     }
 }
@@ -1153,7 +1091,8 @@ interface InterlineQueryResponse extends QueryResponse {
 
 registerTool(
     'get-interline-tickets',
-    '查询12306中转余票信息。尚且只支持查询前十条。',
+    '查询 12306 中转余票，可指定中转站。limitedNum 控制返回方案数，默认最多 10 条。' +
+        'maxPages 控制最多查询的页数，默认 3 页，最多 10 页。设置 sortFlag 时，仅对已读取的符合条件的方案排序，再按 limitedNum 截取。',
     {
         date: schema.date,
         fromStation: schema.fromStation,
@@ -1555,11 +1494,11 @@ async function startMcpHttpServer({
     const streamableHandler = createMcpHandler(
         async () => createRegisteredServer(),
         {
-            onerror: (error) => console.error('MCP HTTP transport error:', error),
+            onerror: (error) => logRequestError('MCP HTTP transport error', error),
         }
     );
     const handleStreamableHttp = toNodeHandler(streamableHandler, {
-        onerror: (error) => console.error('MCP HTTP adapter error:', error),
+        onerror: (error) => logRequestError('MCP HTTP adapter error', error),
     });
     const sseTransports = new Map<string, SSEServerTransport>();
     const allowedHostnames = Array.from(
@@ -1594,7 +1533,7 @@ async function startMcpHttpServer({
                     sseTransports.delete(transport.sessionId);
                 };
                 transport.onerror = (error) =>
-                    console.error('MCP SSE transport error:', error);
+                    logRequestError('MCP SSE transport error', error);
                 await createRegisteredServer().connect(transport);
                 return;
             }
@@ -1611,7 +1550,7 @@ async function startMcpHttpServer({
             }
             sendTextResponse(res, 404, 'Not found.');
         })().catch((error) => {
-            console.error('MCP HTTP server error:', error);
+            logRequestError('MCP HTTP server error', error);
             if (!res.headersSent) {
                 sendTextResponse(res, 500, 'Internal server error.');
             } else {

@@ -98,7 +98,11 @@ async function call(name, overrides = {}) {
 }
 
 test('startup, discovery and current date work offline', async () => {
-    await rpc('tools/list', {});
+    const { tools } = await rpc('tools/list', {});
+    const transfer = tools.find(tool => tool.name === 'get-interline-tickets');
+    assert.match(transfer.description, /limitedNum/);
+    assert.match(transfer.description, /maxPages/);
+    assert.doesNotMatch(transfer.description, /只支持查询前十条/);
     await rpc('resources/list', {});
     const today = await rpc('tools/call', { name: 'get-current-date', arguments: {} });
     assert.match(today.content[0].text, /^\d{4}-\d{2}-\d{2}$/);
@@ -172,6 +176,25 @@ test('ticket tools share only their own query path and reload it on failure', as
         const paths = axios.get.mock.calls.slice(start).map(req => new URL(req.arguments[0]).pathname);
         assert.deepEqual(paths, [init, query, query, query, init, query]);
     }
+});
+
+test('request logs retain diagnostics without cookies, URLs or response data', async t => {
+    await call('get-tickets');
+    const log = t.mock.method(console, 'error', () => {});
+    fetch.mock.mockImplementationOnce(async () => {
+        throw new TypeError('secret-url');
+    });
+    await assert.rejects(call('get-tickets'), /COOKIE_FAILED/);
+    axios.get.mock.mockImplementationOnce(async () => {
+        throw new axios.AxiosError('secret-message', 'ERR_BAD_RESPONSE',
+            { url: 'secret-url', headers: { Cookie: 'secret-cookie' } },
+            { body: 'secret-request' }, { status: 503, data: 'secret-response' });
+    });
+    await assert.rejects(call('get-tickets'), /TICKETS_REQUEST_FAILED/);
+    const logs = log.mock.calls.flatMap(entry => entry.arguments);
+    assert.ok(logs.every(value => typeof value === 'string'));
+    assert.match(logs.join(' '), /TypeError.*AxiosError.*ERR_BAD_RESPONSE.*503/);
+    assert.doesNotMatch(logs.join(' '), /secret/);
 });
 
 test('ticket formats ignore case and CSV keeps the prices in one column', async () => {
