@@ -42,6 +42,7 @@ import {
 
 const { version: VERSION } = createRequire(import.meta.url)('../package.json');
 const REQUEST_TIMEOUT_MS = 15000;
+const COOKIE_TTL_MS = 10 * 60 * 1000;
 const API_BASE = 'https://kyfw.12306.cn';
 const SEARCH_API_BASE = 'https://search.12306.cn';
 const WEB_URL = 'https://www.12306.cn/index/';
@@ -163,7 +164,12 @@ export function logRequestError(context: string, error: unknown) {
     console.error(details.join(' '));
 }
 
-async function getCookie() {
+type CookieCacheEntry = {
+    promise: Promise<Record<string, string> | null>;
+    expiresAt: number;
+};
+
+async function fetchCookie(): Promise<Record<string, string> | null> {
     const url = `${API_BASE}/otn/leftTicket/init`;
     try {
         const response = await fetch(url, {
@@ -171,13 +177,74 @@ async function getCookie() {
         });
         const setCookieHeader = response.headers.getSetCookie();
         if (setCookieHeader) {
-            return parseCookies(setCookieHeader);
+            const cookies = parseCookies(setCookieHeader);
+            return Object.keys(cookies).length > 0 ? cookies : null;
         }
         return null;
     } catch (error) {
         logRequestError('12306 cookie request failed', error);
         return null;
     }
+}
+
+// 并发查询共享 Cookie 初始化请求，有效期内复用，失败或空结果不缓存。
+const cookieSession = (() => {
+    let cached: CookieCacheEntry | undefined;
+    return {
+        get(): CookieCacheEntry {
+            const now = Date.now();
+            if (cached && now < cached.expiresAt) {
+                return cached;
+            }
+            const entry: CookieCacheEntry = {
+                promise: fetchCookie().then(
+                    (cookies) => {
+                        if (cookies == null || Object.keys(cookies).length === 0) {
+                            if (cached === entry) cached = undefined;
+                            return null;
+                        }
+                        return cookies;
+                    },
+                    () => {
+                        if (cached === entry) cached = undefined;
+                        return null;
+                    }
+                ),
+                expiresAt: now + COOKIE_TTL_MS,
+            };
+            cached = entry;
+            return entry;
+        },
+        invalidate(used: CookieCacheEntry) {
+            // 较早的请求失败时，不清除其他请求刚刷新的 Cookie。
+            if (cached === used) cached = undefined;
+        },
+    };
+})();
+
+const COOKIE_FAILED = Symbol('COOKIE_FAILED');
+
+async function requestWithCookies<T>(
+    url: string | URL,
+    params: URLSearchParams
+): Promise<T | null | typeof COOKIE_FAILED> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const entry = cookieSession.get();
+        const cookies = await entry.promise;
+        if (cookies == null) {
+            return COOKIE_FAILED;
+        }
+        const response = await make12306Request<T>(url, params, {
+            Cookie: formatCookies(cookies),
+        });
+        // 上游返回 HTML/文本而非 JSON 时视为 Cookie 失效，刷新后自动重试一次。
+        if (typeof response === 'string' && attempt === 0) {
+            cookieSession.invalidate(entry);
+            continue;
+        }
+        return response;
+    }
+    return null;
 }
 
 const stationIndex = lazyResource(async () => {
@@ -1019,20 +1086,19 @@ registerQuery(
         });
         const path = directPath.get();
         const queryUrl = `${API_BASE}/otn/${await path}`;
-        const cookies = await getCookie();
-        if (cookies == null || Object.entries(cookies).length === 0) {
+        const queryResponse = await requestWithCookies<LeftTicketsQueryResponse>(
+            queryUrl,
+            queryParams
+        );
+        if (queryResponse === COOKIE_FAILED) {
             return queryMessage('error', 'COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
         }
-        const queryResponse = await make12306Request<LeftTicketsQueryResponse>(
-            queryUrl,
-            queryParams,
-            { Cookie: formatCookies(cookies) }
-        );
         if (queryResponse === null || queryResponse === undefined) {
             directPath.invalidate(path);
             return queryMessage('error', 'TICKETS_REQUEST_FAILED', '获取余票数据失败，请稍后重试。');
         }
         if (
+            typeof queryResponse !== 'object' ||
             queryResponse.status === false ||
             !Array.isArray(queryResponse.data?.result) ||
             (queryResponse.data.result.length > 0 && !queryResponse.data.map)
@@ -1169,10 +1235,6 @@ registerQuery(
         }
         const path = interlinePath.get();
         const queryUrl = `${API_BASE}${await path}`;
-        const cookies = await getCookie();
-        if (cookies == null || Object.entries(cookies).length === 0) {
-            return queryMessage('error', 'COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
-        }
 
         const interlineTicketsInfo: InterlineInfo[] = [];
         const seenTrips = new Set<string>();
@@ -1190,14 +1252,20 @@ registerQuery(
         let pagesRead = 0;
         let reason: PaginationInfo['reason'] = 'max_pages';
         while (pagesRead < maxPages) {
-            const response = await make12306Request<InterlineQueryResponse>(
+            const response = await requestWithCookies<InterlineQueryResponse>(
                 queryUrl,
-                queryParams,
-                { Cookie: formatCookies(cookies) }
+                queryParams
             );
-            const data = response?.data;
+            if (response === COOKIE_FAILED) {
+                if (pagesRead > 0) {
+                    reason = 'request_failed';
+                    break;
+                }
+                return queryMessage('error', 'COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
+            }
+            const data = typeof response === 'object' ? response?.data : undefined;
             const invalidPage = !data || typeof data === 'string' || !Array.isArray(data.middleList);
-            if (invalidPage || response?.status === false || data.flag === false) {
+            if (invalidPage || (typeof response === 'object' && response?.status === false) || data.flag === false) {
                 const hint = response && getPresaleHint(date);
                 if (invalidPage && !hint) interlinePath.invalidate(path);
                 if (pagesRead > 0) {
@@ -1370,18 +1438,18 @@ registerQuery(
             rand_code: '',
         });
         const queryUrl = `${API_BASE}/otn/queryTrainInfo/query`;
-        const cookies = await getCookie();
-        if (cookies == null || Object.entries(cookies).length === 0) {
+        const queryResponse = await requestWithCookies<RouteQueryResponse>(
+            queryUrl,
+            queryParams
+        );
+        if (queryResponse === COOKIE_FAILED) {
             return queryMessage('error', 'COOKIE_FAILED', '获取 12306 访问凭证失败，请检查网络后重试。');
         }
-        const queryResponse = await make12306Request<RouteQueryResponse>(
-            queryUrl,
-            queryParams,
-            { Cookie: formatCookies(cookies) }
-        );
-        const routeStationsData = queryResponse?.data?.data;
+        const routeStationsData = typeof queryResponse === 'object' ? queryResponse?.data?.data : undefined;
         if (
-            queryResponse?.status === false || !queryResponse?.data ||
+            typeof queryResponse !== 'object' ||
+            queryResponse === null ||
+            queryResponse.status === false || !queryResponse.data ||
             (routeStationsData != null && !Array.isArray(routeStationsData))
         ) {
             return queryMessage('error', 'TRAIN_ROUTE_REQUEST_FAILED', '获取列车经停信息失败，请稍后重试。');
