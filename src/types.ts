@@ -1,4 +1,19 @@
 #!/usr/bin/env node
+export type PaginationInfo = {
+    pagesRead: number;
+    maxPages: number;
+    complete: boolean;
+    reason: 'exhausted' | 'result_limit' | 'max_pages' | 'request_failed' | 'invalid_cursor';
+};
+
+export type QueryResult<T> = {
+    status: 'success' | 'partial' | 'notice' | 'error';
+    code: string;
+    message: string;
+    data: T[];
+    pagination?: PaginationInfo;
+};
+
 export type TicketData = {
     secret_Sstr: string;
     button_text_info: string;

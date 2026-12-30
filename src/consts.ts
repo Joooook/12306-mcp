@@ -48,10 +48,12 @@ export const SEAT_NAMES: Record<string, string> = {
     '41': '下铺', '43': '上铺', '61': '下铺', '63': '上铺',
 };
 
-export const SEAT_STOCK_FIELDS: Partial<Record<string, Extract<
+type SeatStockField = Extract<
     keyof (TicketData | InterlineTicketData),
     `${string}_num`
->>> = {
+>;
+
+export const SEAT_STOCK_FIELDS: Partial<Record<string, SeatStockField>> = {
     '9': 'swz_num',
     P: 'tz_num',
     M: 'zy_num',

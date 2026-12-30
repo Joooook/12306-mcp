@@ -154,6 +154,49 @@ docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0
 - `earliestStartTime` 和 `latestStartTime` 使用 `0-24` 的整数小时，起始时间必须早于结束时间。例如 `8` 到 `12` 包含 08:00，不包含 12:00。
 - `fromStation`、`toStation` 和 `middleStation` 会自动去除首尾空白。出发地和到达地不能为空。
 
+### 查询结果与分页
+
+从 1.0 起，`get-tickets`、`get-interline-tickets` 和 `get-train-route-stations` 在 `format: "json"` 下返回统一对象。原先直接读取数组的调用方需要改读 `data`，数组元素的字段不变。
+
+```js
+const result = JSON.parse(reply.content[0].text);
+const rows = result.data;
+if (result.status !== 'success') console.warn(result.code, result.message);
+```
+
+| `status` | 含义 | `data` |
+| --- | --- | --- |
+| `success` | 查询成功。有结果时 `code` 为 `OK`，`message` 为空字符串。无匹配时返回对应提示码，如 `TICKETS_NOT_FOUND` | 结果数组或 `[]` |
+| `partial` | 中转查询未能查完。请结合 `message` 和 `pagination.reason` 判断原因 | 已查到的方案。即使是 `[]` 也不能判定没有方案 |
+| `notice` | 预售期提示（`PRESALE_HINT`）或上游中转提示（`NO_INTERLINE_RESULTS`） | `[]` |
+| `error` | 查询失败，MCP 响应同时标记 `isError: true` | `[]` |
+
+上述规范适用于进入工具处理逻辑的请求。MCP SDK 在调用前拒绝的参数错误仍使用 SDK 的错误格式。
+
+中转查询成功读取至少一页后，JSON 会包含 `pagination`。例如第一页没有匹配项，第二页请求失败时会返回
+
+```json
+{
+  "status": "partial",
+  "code": "INTERLINE_PARTIAL",
+  "message": "第 2 页获取或解析失败。已查询 1 页，结果可能不完整。已查询的页面中暂未找到符合条件的中转方案。",
+  "data": [],
+  "pagination": { "pagesRead": 1, "maxPages": 3, "complete": false, "reason": "request_failed" }
+}
+```
+
+`pagesRead` 统计成功读取的页数，包括筛选后没有匹配项的页面。`complete` 表示是否读完上游分页，返回条数仍受 `limitedNum` 限制。
+
+| `reason` | 停止原因 | `status` | `complete` |
+| --- | --- | --- | --- |
+| `exhausted` | 上游明确表示没有下一页 | `success` | `true` |
+| `result_limit` | 未设置排序，已满足 `limitedNum` | `success` | `false` |
+| `max_pages` | 达到 `maxPages`，仍有下一页 | `partial` | `false` |
+| `request_failed` | 后续页面获取或解析失败 | `partial` | `false` |
+| `invalid_cursor` | 分页标志异常，或下一页游标无效、没有前进 | `partial` | `false` |
+
+设置 `sortFlag` 时，只对已读取的合格方案排序，再按 `limitedNum` 截取。默认的 `text` 格式会在部分结果后附加提示。直达查询的 `csv` 格式保留原表头，无匹配时仅返回表头，提示和错误仍为文本。
+
 ## <div align="center">📚Documentation</div>
 
 - [服务原理详解](./docs/principle.md)  12306-MCP服务的工作原理

@@ -91,10 +91,18 @@ await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clien
 transport.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
 const args = { date, fromStation: 'VNP', toStation: 'AOH', format: 'json' };
+async function query(name, overrides = {}) {
+    const result = await rpc('tools/call', { name, arguments: { ...args, ...overrides } });
+    const body = JSON.parse(result.content[0].text);
+    assert.equal(!!result.isError, body.status === 'error');
+    assert.ok(Array.isArray(body.data));
+    return body;
+}
+
 async function call(name, overrides = {}) {
     const result = await rpc('tools/call', { name, arguments: { ...args, ...overrides } });
     assert.ok(!result.isError, JSON.stringify(result));
-    return JSON.parse(result.content[0].text);
+    return JSON.parse(result.content[0].text).data;
 }
 
 test('startup, discovery and current date work offline', async () => {
@@ -160,21 +168,26 @@ test('station tools and resource retry an empty download and share the index', a
 
 test('ticket tools share only their own query path and reload it on failure', async () => {
     await rpc('resources/read', { uri: 'data://all-stations' });
-    for (const [name, init, query] of [
+    for (const [name, init, queryPath] of [
         ['get-tickets', '/otn/leftTicket/init', '/otn/leftTicket/query'],
         ['get-interline-tickets', '/otn/lcQuery/init', '/lcquery/queryG'],
     ]) {
         axios.get.mock.mockImplementationOnce(async () => ({ data: 'invalid page' }));
-        await assert.rejects(call(name), /QUERY_PATH_FAILED/);
+        const failed = await query(name);
+        assert.equal(failed.status, 'error');
+        assert.equal(failed.code, 'QUERY_PATH_FAILED');
         const start = axios.get.mock.callCount();
         const cookies = fetch.mock.callCount();
         await Promise.all([call(name), call(name)]);
         assert.equal(fetch.mock.callCount() - cookies, 2);
         axios.get.mock.mockImplementationOnce(async () => ({ data: null }));
-        await assert.rejects(call(name), /REQUEST_FAILED/);
+        const error = await query(name);
+        assert.equal(error.status, 'error');
+        assert.match(error.code, /REQUEST_FAILED/);
+        assert.equal(error.pagination, undefined);
         await call(name);
         const paths = axios.get.mock.calls.slice(start).map(req => new URL(req.arguments[0]).pathname);
-        assert.deepEqual(paths, [init, query, query, query, init, query]);
+        assert.deepEqual(paths, [init, queryPath, queryPath, queryPath, init, queryPath]);
     }
 });
 
@@ -204,10 +217,16 @@ test('route: distinguish no exact match from search failure before fetching cook
         const result = await rpc('tools/call', { name, arguments: options });
         assert.ok(!result.isError);
         assert.match(result.content[0].text, /TRAIN_NOT_FOUND/);
+        axios.get.mock.mockImplementationOnce(async () => ({ data: { data } }));
+        assert.deepEqual(await query(name, options), {
+            status: 'success', code: 'TRAIN_NOT_FOUND', message: '未查询到对应车次。', data: [],
+        });
     }
     for (const data of [null, { status: false, data: [] }, { data: {} }, { data: [{ station_train_code: 'G1' }] }]) {
         axios.get.mock.mockImplementationOnce(async () => ({ data }));
-        await assert.rejects(call(name, options), /TRAIN_SEARCH_FAILED/);
+        const result = await query(name, options);
+        assert.equal(result.status, 'error');
+        assert.equal(result.code, 'TRAIN_SEARCH_FAILED');
     }
     assert.equal(fetch.mock.callCount(), cookies);
 });
@@ -258,13 +277,20 @@ test('ticket formats ignore case and CSV keeps the prices in one column', async 
     assert.equal(empty.content[0].text, header + '\n');
 });
 
-test('tool failures use MCP error results', async () => {
-    const result = await rpc('tools/call', {
-        name: 'get-tickets',
-        arguments: { ...args, fromStation: '不存在的车站' },
+test('JSON distinguishes success, empty results and MCP errors', async () => {
+    const { data, ...fields } = await query('get-tickets', { limitedNum: 1 });
+    assert.deepEqual(fields, { status: 'success', code: 'OK', message: '' });
+    assert.equal(data.length, 1);
+    assert.deepEqual(await query('get-tickets', { toStation: 'NKH' }), {
+        status: 'success', code: 'TICKETS_NOT_FOUND', message: '未查询到符合条件的列车余票。', data: [],
     });
-    assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /STATION_NOT_FOUND/);
+    assert.deepEqual(await query('get-tickets', { fromStation: '不存在的车站' }), {
+        status: 'error', code: 'STATION_NOT_FOUND', message: '未找到出发站或到达站。', data: [],
+    });
+    assert.deepEqual(await query('get-interline-tickets'), {
+        status: 'success', code: 'INTERLINE_NOT_FOUND', message: '未查询到符合条件的中转方案。', data: [],
+        pagination: { pagesRead: 1, maxPages: 3, complete: true, reason: 'exhausted' },
+    });
 });
 test('direct and transfer: preferred seat inventory, exact standing marker and discount details', async () => {
     const [directResult] = await call('get-tickets', { showDetailedPrice: true });
@@ -467,13 +493,23 @@ test('transfer: keeps reading pages until enough qualifying results', async () =
     };
     cursors.length = 0;
     try {
-        const rows = await call('get-interline-tickets', { fromStation: 'VNP', toStation: 'AOH', trainFilterFlags: 'G', limitedNum: 2, maxPages: 3 });
+        const result = await query('get-interline-tickets', { trainFilterFlags: 'G', limitedNum: 2, maxPages: 3 });
         assert.deepEqual(cursors, [0, 10, 20]);
-        assert.equal(rows.length, 2);
+        assert.equal(result.data.length, 2);
+        assert.deepEqual(result.pagination, { pagesRead: 3, maxPages: 3, complete: true, reason: 'exhausted' });
         cursors.length = 0;
-        const onePageRows = await call('get-interline-tickets', { fromStation: 'VNP', toStation: 'AOH', trainFilterFlags: 'G', limitedNum: 2, maxPages: 1 });
+        const options = { trainFilterFlags: 'G', limitedNum: 2, maxPages: 1 };
+        const first = await query('get-interline-tickets', options);
         assert.deepEqual(cursors, [0]);
-        assert.equal(onePageRows.length, 0);
+        assert.equal(first.data.length, 0);
+        assert.equal(first.status, 'partial');
+        assert.equal(first.code, 'INTERLINE_PAGE_LIMIT');
+        assert.deepEqual(first.pagination, { pagesRead: 1, maxPages: 1, complete: false, reason: 'max_pages' });
+        const text = await rpc('tools/call', {
+            name: 'get-interline-tickets', arguments: { ...args, ...options, format: 'text' },
+        });
+        assert.match(text.content[0].text, /^\[提示 INTERLINE_PAGE_LIMIT\]/);
+        assert.doesNotMatch(text.content[0].text, /INTERLINE_NOT_FOUND|排序/);
         await assert.rejects(
             call('get-interline-tickets', { maxPages: 11 }),
             /maxPages/
@@ -571,7 +607,39 @@ test('transfer: total duration pads minutes and hours', async () => {
     assert.equal((await call('get-interline-tickets', { middleStation: '', limitedNum: 1 }))[0].lishi, '00:05');
 });
 
-test('transfer: rejects a failed page and keeps results from earlier pages', async () => {
+test('transfer: an unsorted limit is satisfied, but a capped sort is partial', async t => {
+    t.after(() => { interlinePages = null; });
+    const name = 'get-interline-tickets';
+    const options = { limitedNum: 1, maxPages: 1 };
+    interlinePages = { 0: { flag: true, can_query: 'Y', result_index: '10', middleList: [trip()] } };
+    const first = await query(name, options);
+    assert.equal(first.status, 'success');
+    assert.equal(first.code, 'OK');
+    assert.deepEqual(first.pagination, { pagesRead: 1, maxPages: 1, complete: false, reason: 'result_limit' });
+    const sorted = await query(name, { ...options, sortFlag: 'duration' });
+    assert.equal(sorted.status, 'partial');
+    assert.equal(sorted.pagination.reason, 'max_pages');
+    assert.match(sorted.message, /排序/);
+    assert.deepEqual(sorted.data, first.data);
+});
+
+test('transfer: missing, stuck or invalid cursors do not claim the last page', async t => {
+    t.after(() => { interlinePages = null; });
+    const name = 'get-interline-tickets';
+    for (const cursor of [0, undefined, -1, 0.5, 'bad']) {
+        interlinePages = { 0: { flag: true, can_query: 'Y', result_index: cursor, middleList: [trip()] } };
+        const result = await query(name);
+        assert.equal(result.status, 'partial');
+        assert.equal(result.code, 'INTERLINE_INVALID_CURSOR');
+        assert.equal(result.data.length, 1);
+        assert.deepEqual(result.pagination, { pagesRead: 1, maxPages: 3, complete: false, reason: 'invalid_cursor' });
+    }
+    interlinePages = { 0: { flag: true, middleList: [trip()] } };
+    const text = await rpc('tools/call', { name, arguments: { ...args, format: 'text' } });
+    assert.match(text.content[0].text, /G65[\s\S]*\[提示 INTERLINE_INVALID_CURSOR\]/);
+});
+
+test('transfer: rejects a failed page and keeps results from earlier pages', async t => {
     const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
     const failedPage = {
         flag: false,
@@ -583,20 +651,35 @@ test('transfer: rejects a failed page and keeps results from earlier pages', asy
         interlinePages = { 0: failedPage };
         const result = await rpc('tools/call', {
             name: 'get-interline-tickets',
-            arguments: { ...args, date: today },
+            arguments: { ...args, date: today, format: 'text' },
         });
         assert.equal(result.content[0].text, '[提示 NO_INTERLINE_RESULTS] 未查询到符合条件的中转方案。（上游信息：中转查询失败，请稍后重试）');
 
-        for (const laterPage of [failedPage, null]) {
+        const notice = await query('get-interline-tickets', { date: today });
+        assert.equal(notice.status, 'notice');
+        assert.equal(notice.code, 'NO_INTERLINE_RESULTS');
+        assert.deepEqual(notice.data, []);
+        const malformed = { flag: true, can_query: 'N', middleList: [{ ...trip(), start_time: null }] };
+        const log = t.mock.method(console, 'error', () => {});
+        for (const laterPage of [failedPage, null, {}, malformed]) {
             interlinePages = {
                 0: { flag: true, can_query: 'Y', result_index: 10, middleList: [trip()] },
                 10: laterPage,
             };
             cursors.length = 0;
-            const rows = await call('get-interline-tickets', { limitedNum: 2 });
+            const result = await query('get-interline-tickets', { limitedNum: 2 });
             assert.deepEqual(cursors, [0, 10]);
-            assert.equal(rows.length, 1);
+            assert.equal(result.data.length, 1);
+            assert.equal(result.status, 'partial');
+            assert.equal(result.code, 'INTERLINE_PARTIAL');
+            assert.match(result.message, /第 2 页/);
+            assert.deepEqual(result.pagination, { pagesRead: 1, maxPages: 3, complete: false, reason: 'request_failed' });
+            const filtered = await query('get-interline-tickets', { trainFilterFlags: 'K' });
+            assert.equal(filtered.status, 'partial');
+            assert.equal(filtered.pagination.reason, 'request_failed');
+            assert.deepEqual(filtered.data, []);
         }
+        assert.match(log.mock.calls[0].arguments[0], /TICKET_PARSE_FAILED/);
     } finally {
         interlinePages = null;
         cursors.length = 0;

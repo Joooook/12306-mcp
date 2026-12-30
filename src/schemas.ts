@@ -57,4 +57,4 @@ export const showDetailedPrice = z.boolean().default(false).describe(
     '是否在价格输出中包含铺位和折扣明细，默认为 false。'
 );
 export const textOrJson = z.string().toLowerCase().regex(/^(text|json)$/).default('text')
-    .describe('返回结果格式，默认为text，建议使用text。可选标志：[text, json]');
+    .describe('默认 text，可选 json。json 返回含 status、code、message 和 data 数组的对象。');

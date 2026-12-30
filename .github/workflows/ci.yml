@@ -1,0 +1,47 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node.js ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['20.0.0', '24.x']
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies and build
+        run: npm ci
+
+      - name: Run offline tests
+        run: npm test
+
+      - name: Check npm package contents
+        shell: bash
+        run: |
+          npm pack --dry-run --ignore-scripts --json | node -e '
+            const fs = require("node:fs");
+            const [{ files }] = JSON.parse(fs.readFileSync(0, "utf8"));
+            const packed = new Set(files.map(file => file.path));
+            const { main, bin } = require("./package.json");
+            const expected = [main, ...Object.values(bin), ...fs.readdirSync("build").map(file => "build/" + file)];
+            for (const file of expected) {
+              if (!packed.has(file.replace(/^\.\//, ""))) throw new Error("Missing from npm package: " + file);
+            }
+          '
