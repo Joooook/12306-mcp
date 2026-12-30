@@ -82,7 +82,7 @@
 | `code` | 字符串 | 程序判断用的[返回码](#返回码) |
 | `message` | 字符串 | 面向用户的说明，正常有结果时为空字符串 |
 | `data` | 数组 | 直达车次、中转方案或经停站。提示和错误时为 `[]` |
-| `pagination` | 对象，可选 | 中转成功读取至少一页后提供，包含 `pagesRead`、`maxPages`、`complete`、`reason`，见[分页规则](../README.md#查询结果与分页) |
+| `pagination` | 对象，可选 | 中转成功读取至少一页后提供，包含 `pagesRead`、`maxPages`、`complete`、`reason`，见[分页规则](./migration.md#5-判断中转查询是否完整) |
 
 ### 直达车次与中转单段
 
