@@ -14,6 +14,8 @@ A 12306 ticket search server based on the Model Context Protocol (MCP). The serv
 
 基于 Model Context Protocol (MCP) 的12306购票搜索服务器。提供了简单的API接口，允许大模型利用接口搜索12306购票信息。
 
+[工具参数与返回码](./docs/tools.md) · [调用示例](./docs/principle.md) · [0.3.11 → 1.0.0 迁移指南](./docs/migration.md)
+
 **如需Skill -> https://github.com/Joooook/12306-skill**
 
 ## <div align="center">🍬Sponsor‌</div>
@@ -50,9 +52,12 @@ A 12306 ticket search server based on the Model Context Protocol (MCP). The serv
 
 ~~~bash
 git clone https://github.com/Joooook/12306-mcp.git
-npm i
+cd 12306-mcp
+npm ci
+npm start
 ~~~
 
+以上命令从源码构建并启动 stdio 服务。下方的 `npx` 命令和当前 Dockerfile 使用 npm 已发布版本。若要验证尚未发布的改动，请使用本地构建，HTTP 模式运行 `npm start -- --port 8080`。
 
 ## <div align="center">▶️Quick Start</div>
 
@@ -63,33 +68,38 @@ npx -y 12306-mcp
 
 ### CLI-http
 ~~~bash
-npx -y 12306-mcp --port [端口号]
+npx -y 12306-mcp --port 8080
 ~~~
 
 指定 `--host` 或 `--port` 可启动 HTTP 服务。端口依次取自 `--port`、环境变量 `PORT` 和默认值 `8080`。仅设置 `PORT` 时仍使用 stdio。
 
 `/mcp` 支持 2025 年的 MCP 协议版本和 `2026-07-28` 版本。旧版 SSE 客户端可连接 `/sse`，并向 `/message` 发送消息。三个路径均兼容末尾的 `/`。
 
-HTTP 服务默认只允许来自 `localhost`、`127.0.0.1` 和 `[::1]` 的 Host 与
-Origin，本地访问无需额外配置白名单。
+### HTTP 部署安全
+
+本机使用时保留默认监听地址 `localhost`，客户端连接 `http://localhost:8080/mcp`。服务默认允许的 Host 和 Origin 主机名为 `localhost`、`127.0.0.1` 和 `[::1]`。Host 或 Origin 校验失败时返回 HTTP 403。
+
+**服务没有内置用户认证或 TLS。** Host 和 Origin 检查不能验证调用者身份。远程使用时，建议在受控网络内通过反向代理提供 HTTPS 和身份验证，限制对后端端口的直接访问。可参考 [MCP 传输规范中的安全要求](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#security-warning)。
 
 使用 `--host 0.0.0.0` 只表示监听所有网络接口，不会自动允许远程 Host。
 通过 `--allowed-host` 添加服务收到的 Host 主机名或 IP 地址。浏览器请求携带 Origin 时，通过 `--allowed-origin` 添加网页来源的主机名。两项都省略协议和端口。
 
 ~~~bash
 npx -y 12306-mcp --host 0.0.0.0 --port 8080 \
-  --allowed-host 10.8.5.154 mcp.example.com \
+  --allowed-host mcp.example.com \
   --allowed-origin client.example.com
 ~~~
 
 `--allowed-origin` 仅用于校验请求来源。浏览器跨域调用还需由反向代理处理 CORS 预检（`OPTIONS`），并为允许的来源设置跨域响应头。普通 MCP 客户端通常只需配置 `--allowed-host`。
+
+反向代理应只转发预期的 Host，保留浏览器发送的 Origin。使用旧版 SSE 时，代理需支持长连接并及时转发事件。同一会话的 `GET /sse` 和 `POST /message?sessionId=…` 需要路由到同一服务进程。
 
 ### Runtime requirements
 
 The server requires Node.js 20 or newer. The `npm run debug` command runs
 MCP Inspector 2.0.0 through `npx`, which requires Node.js 22.19.0 or newer.
 
-### MCP sever configuration
+### MCP server configuration
 
 ~~~json
 {
@@ -109,13 +119,13 @@ MCP Inspector 2.0.0 through `npx`, which requires Node.js 22.19.0 or newer.
 ### Docker-stdio
 ~~~bash
 docker build . -t 12306-mcp
-docker run --rm -it 12306-mcp npx 12306-mcp
+docker run --rm -i 12306-mcp npx 12306-mcp
 ~~~
 
 ### Docker-http
 ~~~bash
 docker build . -t 12306-mcp
-docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0.0 --port 8080
+docker run -p 127.0.0.1:8080:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0.0 --port 8080
 ~~~
 
 
@@ -156,7 +166,7 @@ docker run -p 127.0.0.1:[your_port]:8080 -d 12306-mcp npx 12306-mcp --host 0.0.0
 
 ### 查询结果与分页
 
-从 1.0 起，`get-tickets`、`get-interline-tickets` 和 `get-train-route-stations` 在 `format: "json"` 下返回统一对象。原先直接读取数组的调用方需要改读 `data`，数组元素的字段不变。
+从 1.0 起，`get-tickets`、`get-interline-tickets` 和 `get-train-route-stations` 在 `format: "json"` 下返回统一对象。原先直接读取数组的调用方需要改读 `data`。票价和库存字段也有调整，详见[迁移指南](./docs/migration.md)。
 
 ```js
 const result = JSON.parse(reply.content[0].text);
@@ -199,9 +209,12 @@ if (result.status !== 'success') console.warn(result.code, result.message);
 
 ## <div align="center">📚Documentation</div>
 
-- [服务原理详解](./docs/principle.md)  12306-MCP服务的工作原理
-- [架构图](./docs/architecture.md)  12306-MCP服务的架构图
-   ![12306-MCP 服务架构图](./docs/architecture.png)
+- [工具参考](./docs/tools.md) — 8 个工具、车站资源、参数默认值、结果字段和[返回码](./docs/tools.md#返回码)
+- [服务原理与调用示例](./docs/principle.md) — 按需加载、站点匹配及三个查询工具的请求示例
+- [0.3.11 → 1.0.0 迁移指南](./docs/migration.md) — JSON、车次筛选、票价、分页与启动脚本
+- [服务架构](./docs/architecture.md) — 传输入口、缓存和数据依赖
+
+![12306-MCP 服务架构图](./docs/architecture.png)
 
 ## <div align="center">👉️Reference</div>
 - [modelcontextprotocol/modelcontextprotocol](https://github.com/modelcontextprotocol/modelcontextprotocol)

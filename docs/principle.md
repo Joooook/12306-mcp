@@ -1,169 +1,103 @@
-# 12306-MCP 服务 原理
+# 12306-MCP 查询原理与示例
 
-## 1. 启动与按需加载
+[架构图](./architecture.md) · [工具参数与返回码](./tools.md) · [1.0 迁移指南](./migration.md)
 
-服务启动、MCP 握手、列出工具和资源、获取当前日期均无需访问 12306。车站索引、直达查询地址和中转查询地址分别在首次使用时加载，在进程内缓存。并发请求共享同一次加载，加载失败后，下次使用时重试。
+## 启动与按需加载
 
-### 1.1 车站数据加载
+服务启动、MCP 握手、列出工具和资源、调用 `get-current-date` 均无需访问 12306。首次需要某项数据时才发起请求，并发调用共享加载中的 Promise。加载失败后，下次使用时重试。
 
-首次查询车站或余票、读取 `data://all-stations` 资源时，服务通过 `getStations()` 获取全国车站信息并构建四个索引。
+| 缓存 | 首次触发 | 来源 |
+| --- | --- | --- |
+| 车站索引 | 车站工具、车站资源或余票查询 | 从 12306 首页定位并解析车站名称脚本 |
+| 直达查询地址 | 直达余票查询 | 从 `/otn/leftTicket/init` 提取 `CLeftTicketUrl` |
+| 中转查询地址 | 中转余票查询 | 从 `/otn/lcQuery/init` 提取 `lc_search_url` |
 
-**具体流程：**
-1. 访问 12306 首页 (https://www.12306.cn/index/)
-2. 从 HTML 中提取车站名称 JS 文件路径 
-3. 下载并解析 JS 文件，获取原始车站数据
-4. 基于车站数据得到四个核心数据结构映射表
+三项缓存彼此独立。余票请求未得到响应时，服务会使对应地址失效，供下次查询重新加载。每次余票查询都会获取新的 Cookie，中转各页共用本次查询的 Cookie。经停站查询直接搜索车次，不依赖车站索引或余票查询地址。
 
-```typescript
-// 1. 车站id -> 车站信息
-STATIONS: Record<string, StationData>        
+## 车站与城市
 
-// "AAA": {
-// "station_id": "@aaa",
-// "station_name": "北京北",
-// "station_code": "AAA",
-// "station_pinyin": "beijingbei",
-// "station_short": "aaa",
-// "station_index": "0",
-// "code": "1234",
-// "city": "北京",
-// "r1": "",
-// "r2": ""
-// }
+| 索引 | 键 | 值 |
+| --- | --- | --- |
+| `STATIONS` | 站码，如 `VNP` | 完整车站信息，也是 `data://all-stations` 的内容 |
+| `CITY_STATIONS` | 城市名 | 该市各站的 `station_code` 和 `station_name` |
+| `CITY_CODES` | 城市名 | 与城市同名的代表站，部分城市没有此项 |
+| `NAME_STATIONS` | 站名 | 该站的 `station_code` 和 `station_name` |
 
+以北京为例，默认范围 `auto` 下，`北京` 查全城，`北京站` 只查北京站，`北京南` 和 `VNP` 都只查北京南站。要用代表站码 `BJP` 查全城，请把对应的范围设为 `city`。
 
-//  2. 城市名 ->  车站id 和 站名 (可能一个城市多个站)
-CITY_STATIONS: Record<string, { station_code: string; station_name: string }[]>
+全城查询会优先以同名站向上游发起一次查询。没有同名站时使用解析到的站码或城市列表中的首站。服务再按结果中的实际上下车站筛选，不逐站发起请求。
 
-// "北京": [{"station_code": "AAA","station_name": "北京北"},{"station_code": "BBB","station_name": "京东"},...]
+## 调用示例
 
-// 3. 车站名(与城市名相同,只会有一个) -> 车站id 和 站名 
-CITY_CODES: Record<string, { station_code: string; station_name: string }>      
+以下 JSON 均为 MCP `tools/call` 的 `params`。请将示例日期换成实际出行日期。遇到“明天”“后天”等相对日期，先用 `get-current-date` 获取上海日期，再按日历计算。
 
-// "北京":{"station_code":"CCC","station_name":"北京"}
+### 直达余票
 
-// 4. 车站名 ->  车站id 和 站名
-NAME_STATIONS: Record<string, { station_code: string; station_name: string }>   
+查询北京全城到上海虹桥、上午 8 点至中午 12 点前出发的高速列车，按历时取前三条。
 
-// "北京北":{"station_code":"AAA","station_name":"北京北"}
-
+```json
+{
+  "name": "get-tickets",
+  "arguments": {
+    "date": "2027-01-08",
+    "fromStation": "北京",
+    "toStation": "上海虹桥",
+    "trainFilterFlags": "GTK",
+    "earliestStartTime": 8,
+    "latestStartTime": 12,
+    "sortFlag": "duration",
+    "limitedNum": 3,
+    "format": "json"
+  }
+}
 ```
 
-### 1.2 余票查询地址
+服务先核对乘车区间，解析席别、余票与列车特色，再按车次、特色和出发时间筛选，最后排序和截取。`start_date` 是旅客上车日期，`arrive_date` 由上车日期、出发时间和历时计算，可跨日、跨年。
 
-直达和中转查询各自从对应的初始化页面提取地址。余票请求失败时，服务清除对应的地址缓存，下次查询时重新获取。每次查询仍实时获取 Cookie 和余票数据。
+### 中转余票
 
-## 2. MCP tools
+查询北京到上海、在南京换乘的方案。允许同城换站，最多读取 5 页，按总历时取前 3 条。
 
-### 2.1 基础tool
-
-- **`get-current-date`**: 获取上海时区当前日期
-  - 返回当前上海时区的时间日期字符串("yyyy-MM-dd")
-  - 为其他工具提供准确的查询日期基准
-
-- **`get-stations-code-in-city`**: 查询城市内所有车站（使用 `CITY_STATIONS`）
-  - 输入：中文城市名
-  - 查找：`CITY_STATIONS[city]` 获取该城市所有车站列表
-  - 返回：包含 `station_code` 和 `station_name` 的数组
-    
-- **`get-station-code-of-citys`**: 获取城市代表车站id（使用 `CITY_CODES`）
-  - 输入：城市名（支持 "|" 分隔的多个城市）
-  - 查找：`CITY_CODES[city]` 获取与城市同名的主要车站
-  - 返回：每个城市对应的代表车站信息
-
-- **`get-station-code-by-names`**: 车站名转车站id（使用 `NAME_STATIONS`）
-  - 输入：具体车站名（支持 "|" 分隔的多个车站）
-  - 查找：`NAME_STATIONS[stationName]` 精确匹配车站名
-  - 返回：车站id和车站名
-
-- **`get-station-by-telecode`**: 车站id查车站信息（使用 `STATIONS`）
-  - 输入：车站id
-  - 查找：`STATIONS[telecode]` 获取完整车站信息
-  - 返回：包含拼音、城市等详细信息
-
-### 2.2 核心tool (输入可通过基础tool获取)
-
-- **`get-tickets`**: 查询12306余票信息
-  - 输入：出发日期、出发站id、到达站id、车次类型筛选
-  - 参数处理：检查日期不早于当前日期，验证车站id存在性, 构造请求入参
-  - Cookie 处理：先获取 12306 Cookie 用于身份验证
-  - API 调用：从 `/otn/leftTicket/init` 获取 `CLeftTicketUrl`，在 `/otn/` 下查询
-  - 数据处理, 车次类型筛选
-  - 返回格式化数据
-
-- **`get-interline-tickets`**: 中转换乘查询，支持指定中转站
-  - 输入：出发站id、到达站id、中转站id、是否显示无座、车次类型筛选
-  - 参数处理：检查日期不早于当前日期，验证车站id存在性, 构造请求入参
-  - Cookie 处理：先获取 12306 Cookie 用于身份验证
-  - API 调用：从 `/otn/lcQuery/init` 获取 `lc_search_url` 并查询
-  - 数据处理, 车次类型筛选
-  - 返回格式化数据
-
-- **`get-train-route-stations`**: 列车经停站查询
-  - 输入：车次编码(可以调用get-tickets获取)、出发站id、到达站id、出发日期
-  - 参数处理：检查日期不早于当前日期，验证车站id存在性, 构造请求入参
-  - Cookie 处理：先获取 12306 Cookie 用于身份验证
-  - API 调用：访问 `/otn/czxx/queryByTrainNo` 接口
-  - 返回格式化数据
-
-## 3. 数据流程与工具关系
-
-### 3.1 车票查询流程
-
-```
-用户查询 "后天北京到上海的高铁" - 大模型调用流程：
-    ↓
-1. get-current-date() → "2026-12-26" (获取当前日期)
-2. 大模型理解后天日期 → "2026-12-28"
-3. 按乘车日期选高铁字头，2026-12-28 起使用 GTK，此前使用 G。
-    ↓
-4. get-tickets(date: "2026-12-28", fromStation: "北京", toStation: "上海", trainFilterFlags: "GTK")
-    ↓
-5. 内部数据处理(参数验证, Cookie获取, API调用, 格式化输出文本)
-    ↓
-6. 返回格式化的高铁车次信息（车次、时间、价格、余票等）
+```json
+{
+  "name": "get-interline-tickets",
+  "arguments": {
+    "date": "2027-01-08",
+    "fromStation": "北京",
+    "toStation": "上海",
+    "middleStation": "南京",
+    "middleScope": "city",
+    "maxPages": 5,
+    "limitedNum": 3,
+    "sortFlag": "duration",
+    "format": "json"
+  }
+}
 ```
 
-### 3.2 中转查询流程
+1. 核对首段上车站、首段下车站、次段上车站和最终下车站。若只接受南京南站内换乘，传 `middleStation: "南京南"` 和 `middleScope: "exact"`。
+2. 按首段出发时间筛选，两段都须满足字头和特色条件。根据两段的列车编号、上车日期与时间、上下车站码去重。
+3. 即使整页都被过滤，只要上游允许继续、游标前进且未达到页数上限，仍可读取下一页。未排序时取够条数即可停止。
+4. 设置排序后，在已读范围内排序并截取。若 `pagination.complete` 为 `false`，不能据此认定找到了所有方案中的最短历时。
 
-```
-用户查询 "深圳到拉萨，经过西安中转"
-    ↓
-1. 获取三个城市的车站id
-2. get-interline-tickets(from: "SZQ", to: "LSO", transfer: "XAY")
-    ↓
-3. 内部数据处理(参数验证, Cookie获取, API调用, 格式化输出文本)
-    ↓
-4. 返回中转方案（第一程 + 第二程）
-```
+实际换乘站分别见 `ticketList[0].to_station` 和 `ticketList[1].from_station`。跨夜换乘时，首段到达日期可能早于第二段上车日期。
 
-### 3.3 经停站查询流程
+### 列车经停站
 
-```
-用户查询 "G1次列车经停哪些站"
-    ↓
-1. get-train-route-stations(trainNo: "G1", from: "BJP", to: "SHH")
-    ↓
-2. 数据处理：parseRouteStationsData() → parseRouteStationsInfo()
-    ↓
-3. 返回经停站列表（站名、到达时间、出发时间、停留时间）
+查询指定日期 G1 次列车的经停站。
+
+```json
+{
+  "name": "get-train-route-stations",
+  "arguments": {
+    "trainCode": "G1",
+    "departDate": "2027-01-08",
+    "format": "json"
+  }
+}
 ```
 
-### 3.4 工具依赖关系
+服务将 `trainCode` 去除首尾空白并转为大写，调用 `/search/v1/train/search`，在候选项中精确匹配 `station_train_code`。只匹配到 `G10` 时，查询 `G1` 会返回 `TRAIN_NOT_FOUND`。
 
-```
-基础工具层：
-├── get-current-date 
-├── get-stations-code-in-city 
-└── get-station-code-of-citys 
-└── get-station-code-by-names 
-└── get-station-by-telecode 
-
-     ↓ 为核心工具层提供基础数据
-
-核心工具层：
-├── get-tickets (依赖车站id)
-├── get-interline-tickets (依赖车站id)
-└── get-train-route-stations (依赖车站id和车次号)
-```
+找到匹配项后，服务用内部编号 `train_no` 和出发日期请求 `/otn/queryTrainInfo/query`。结果按站序排列。若从余票结果继续查询，使用 `start_train_code` 作为 `trainCode`，并确认该趟列车的出发日期，尤其是跨夜列车。
 
