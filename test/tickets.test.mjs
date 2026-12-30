@@ -178,6 +178,40 @@ test('ticket tools share only their own query path and reload it on failure', as
     }
 });
 
+test('route: normalize the train code and use the exact match after a prefix match', async () => {
+    const start = axios.get.mock.callCount();
+    axios.get.mock.mockImplementationOnce(async () => ({ data: { data: [
+        { station_train_code: 'G10', train_no: '001' },
+        { station_train_code: 'G1', train_no: '002' },
+    ] } }));
+    axios.get.mock.mockImplementationOnce(async () => ({ data: { data: { data: [
+        { station_name: '北京南', station_train_code: 'G1' },
+    ] } } }), start + 1);
+    const rows = await call('get-train-route-stations', { trainCode: ' g1 ', departDate: date });
+    const [search, route] = axios.get.mock.calls.slice(start).map(req => new URL(req.arguments[0]));
+    assert.equal(search.searchParams.get('keyword'), 'G1');
+    assert.equal(route.searchParams.get('leftTicketDTO.train_no'), '002');
+    assert.equal(rows[0].station_name, '北京南');
+});
+
+test('route: distinguish no exact match from search failure before fetching cookies', async () => {
+    const cookies = fetch.mock.callCount();
+    const name = 'get-train-route-stations';
+    const options = { trainCode: 'G1', departDate: date };
+    await assert.rejects(call(name, { ...options, trainCode: '  ' }), /trainCode/);
+    for (const data of [[], [{ station_train_code: 'G10', train_no: '001' }]]) {
+        axios.get.mock.mockImplementationOnce(async () => ({ data: { data } }));
+        const result = await rpc('tools/call', { name, arguments: options });
+        assert.ok(!result.isError);
+        assert.match(result.content[0].text, /TRAIN_NOT_FOUND/);
+    }
+    for (const data of [null, { status: false, data: [] }, { data: {} }, { data: [{ station_train_code: 'G1' }] }]) {
+        axios.get.mock.mockImplementationOnce(async () => ({ data }));
+        await assert.rejects(call(name, options), /TRAIN_SEARCH_FAILED/);
+    }
+    assert.equal(fetch.mock.callCount(), cookies);
+});
+
 test('request logs retain diagnostics without cookies, URLs or response data', async t => {
     await call('get-tickets');
     const log = t.mock.method(console, 'error', () => {});

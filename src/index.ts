@@ -1307,7 +1307,10 @@ registerTool(
     {
         trainCode: z
             .string()
-            .describe('要查询的车次 `train_code`，例如"G1033"。'),
+            .trim()
+            .min(1)
+            .toUpperCase()
+            .describe('要查询的完整车次号 `train_code`，例如 "G1033"。'),
         departDate: schema.date
             .describe(
                 '列车出发的日期 (格式: yyyy-MM-dd)。如果用户提供的是相对日期，请务必先调用 `get-current-date` 解析。'
@@ -1324,13 +1327,22 @@ registerTool(
             searchUrl,
             searchParams
         );
-        if (searchResponse?.data == null || searchResponse.data.length == 0) {
+        if (searchResponse?.status === false || !Array.isArray(searchResponse?.data)) {
+            return toolError('TRAIN_SEARCH_FAILED', '搜索车次失败，请稍后重试。');
+        }
+        const searchData = searchResponse.data.find(
+            (train) => train?.station_train_code === trainCode
+        );
+        if (!searchData) {
             return toolNotice('TRAIN_NOT_FOUND', '未查询到对应车次。');
         }
+        const trainNo = typeof searchData.train_no === 'string' ? searchData.train_no.trim() : '';
+        if (!trainNo) {
+            return toolError('TRAIN_SEARCH_FAILED', '未获取到有效列车编号。');
+        }
 
-        const searchData = searchResponse.data[0];
         const queryParams = new URLSearchParams({
-            'leftTicketDTO.train_no': searchData.train_no,
+            'leftTicketDTO.train_no': trainNo,
             'leftTicketDTO.train_date': departDate,
             rand_code: '',
         });
