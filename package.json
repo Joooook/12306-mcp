@@ -1,6 +1,6 @@
 {
   "name": "12306-mcp",
-  "version": "0.3.11",
+  "version": "1.0.0-rc.1",
   "main": "build/index.js",
   "scripts": {
     "prebuild": "run-script-os",
