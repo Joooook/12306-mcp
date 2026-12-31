@@ -179,7 +179,7 @@ test('ticket tools share only their own query path and reload it on failure', as
         const start = axios.get.mock.callCount();
         const cookies = fetch.mock.callCount();
         await Promise.all([call(name), call(name)]);
-        assert.equal(fetch.mock.callCount() - cookies, 2);
+        assert.equal(fetch.mock.callCount() - cookies, name === 'get-tickets' ? 1 : 0);
         axios.get.mock.mockImplementationOnce(async () => ({ data: null }));
         const error = await query(name);
         assert.equal(error.status, 'error');
@@ -234,10 +234,13 @@ test('route: distinguish no exact match from search failure before fetching cook
 test('request logs retain diagnostics without cookies, URLs or response data', async t => {
     await call('get-tickets');
     const log = t.mock.method(console, 'error', () => {});
+    const expired = Date.now() + 10 * 60 * 1000 + 1;
+    const nowMock = t.mock.method(Date, 'now', () => expired);
     fetch.mock.mockImplementationOnce(async () => {
         throw new TypeError('secret-url');
     });
     await assert.rejects(call('get-tickets'), /COOKIE_FAILED/);
+    nowMock.mock.restore();
     axios.get.mock.mockImplementationOnce(async () => {
         throw new axios.AxiosError('secret-message', 'ERR_BAD_RESPONSE',
             { url: 'secret-url', headers: { Cookie: 'secret-cookie' } },
@@ -248,6 +251,124 @@ test('request logs retain diagnostics without cookies, URLs or response data', a
     assert.ok(logs.every(value => typeof value === 'string'));
     assert.match(logs.join(' '), /TypeError.*AxiosError.*ERR_BAD_RESPONSE.*503/);
     assert.doesNotMatch(logs.join(' '), /secret/);
+});
+
+test('cookies: deduplicate concurrent init calls, reuse within TTL, refresh after expiry and do not cache failures', async t => {
+    await call('get-tickets');
+    let now = Date.now() + 11 * 60 * 1000;
+    const nowMock = t.mock.method(Date, 'now', () => now);
+    const fetchStart = fetch.mock.callCount();
+    const axiosStart = axios.get.mock.callCount();
+    fetch.mock.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return new Response(null, { headers: { 'Set-Cookie': 'session=parallel; Path=/' } });
+    });
+
+    const results = await Promise.all(Array.from({ length: 5 }, () => call('get-tickets')));
+    assert.equal(fetch.mock.callCount() - fetchStart, 1);
+    for (const rows of results) {
+        assert.equal(rows[0].start_train_code, 'G2');
+    }
+    const parallelCookies = axios.get.mock.calls.slice(axiosStart).map(req => req.arguments[1]?.headers?.Cookie);
+    assert.deepEqual(parallelCookies, Array(5).fill('session=parallel'));
+
+    // Within 10-minute TTL, subsequent calls reuse the cached cookie.
+    now += 5 * 60 * 1000;
+    await call('get-tickets');
+    await call('get-interline-tickets');
+    assert.equal(fetch.mock.callCount() - fetchStart, 1);
+
+    // After TTL expires, refresh once and use the new cookie.
+    now += 5 * 60 * 1000;
+    fetch.mock.mockImplementationOnce(async () => new Response(null, {
+        headers: { 'Set-Cookie': 'session=refreshed; Path=/' },
+    }));
+    const refreshAxiosIdx = axios.get.mock.callCount();
+    await call('get-tickets');
+    assert.equal(fetch.mock.callCount() - fetchStart, 2);
+    assert.equal(axios.get.mock.calls[refreshAxiosIdx].arguments[1]?.headers?.Cookie, 'session=refreshed');
+
+    // Empty Set-Cookie fails and is not cached.
+    now += 10 * 60 * 1000;
+    fetch.mock.mockImplementationOnce(async () => new Response(null));
+    await assert.rejects(call('get-tickets'), /COOKIE_FAILED/);
+    assert.equal(fetch.mock.callCount() - fetchStart, 3);
+
+    nowMock.mock.restore();
+    await call('get-tickets');
+    assert.equal(fetch.mock.callCount() - fetchStart, 4);
+});
+
+test('cookies: invalidate stale cookie and retry once on non-JSON response', async () => {
+    await call('get-tickets');
+
+    // Direct query: HTML response triggers one refresh and succeeds.
+    const directFetchStart = fetch.mock.callCount();
+    const directAxiosStart = axios.get.mock.callCount();
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>session expired</html>' }));
+    fetch.mock.mockImplementationOnce(async () => new Response(null, {
+        headers: { 'Set-Cookie': 'session=retried; Path=/' },
+    }));
+    const directRows = await call('get-tickets');
+    assert.equal(directRows[0].start_train_code, 'G2');
+    assert.equal(fetch.mock.callCount() - directFetchStart, 1);
+    assert.equal(axios.get.mock.callCount() - directAxiosStart, 2);
+    assert.equal(axios.get.mock.calls[directAxiosStart + 1].arguments[1]?.headers?.Cookie, 'session=retried');
+
+    // Persistent HTML response stops after a single retry (no loop).
+    const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
+    const loopFetchStart = fetch.mock.callCount();
+    const loopAxiosStart = axios.get.mock.callCount();
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>blocked</html>' }), loopAxiosStart);
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>blocked</html>' }), loopAxiosStart + 1);
+    const blocked = await query('get-tickets', { date: today });
+    assert.equal(blocked.status, 'error');
+    assert.equal(blocked.code, 'TICKETS_REQUEST_FAILED');
+    assert.equal(fetch.mock.callCount() - loopFetchStart, 1);
+    assert.equal(axios.get.mock.callCount() - loopAxiosStart, 2);
+
+    // Concurrent expired-cookie retries share one refresh request.
+    await call('get-tickets');
+    const sharedFetchStart = fetch.mock.callCount();
+    const sharedAxiosStart = axios.get.mock.callCount();
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>expired</html>' }), sharedAxiosStart);
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>expired</html>' }), sharedAxiosStart + 1);
+    fetch.mock.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return new Response(null, { headers: { 'Set-Cookie': 'session=shared; Path=/' } });
+    });
+    const [first, second] = await Promise.all([call('get-tickets'), call('get-tickets')]);
+    assert.equal(first[0].start_train_code, 'G2');
+    assert.equal(second[0].start_train_code, 'G2');
+    assert.equal(fetch.mock.callCount() - sharedFetchStart, 1);
+
+    // Interline query: HTML response triggers one refresh and succeeds.
+    const interlineFetchStart = fetch.mock.callCount();
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>expired</html>' }));
+    fetch.mock.mockImplementationOnce(async () => new Response(null, {
+        headers: { 'Set-Cookie': 'session=interline; Path=/' },
+    }));
+    const transfer = await query('get-interline-tickets');
+    assert.equal(transfer.status, 'success');
+    assert.equal(fetch.mock.callCount() - interlineFetchStart, 1);
+
+    // Route query: HTML response triggers one refresh and succeeds.
+    const routeFetchStart = fetch.mock.callCount();
+    const routeAxiosStart = axios.get.mock.callCount();
+    axios.get.mock.mockImplementationOnce(async () => ({ data: { data: [
+        { station_train_code: 'G1', train_no: '002' },
+    ] } }), routeAxiosStart);
+    axios.get.mock.mockImplementationOnce(async () => ({ data: '<html>expired</html>' }), routeAxiosStart + 1);
+    axios.get.mock.mockImplementationOnce(async () => ({ data: { data: { data: [
+        { station_name: '北京南', station_train_code: 'G1' },
+    ] } } }), routeAxiosStart + 2);
+    fetch.mock.mockImplementationOnce(async () => new Response(null, {
+        headers: { 'Set-Cookie': 'session=route; Path=/' },
+    }));
+    const routeRows = await call('get-train-route-stations', { trainCode: 'G1', departDate: date });
+    assert.equal(routeRows[0].station_name, '北京南');
+    assert.equal(fetch.mock.callCount() - routeFetchStart, 1);
+    assert.equal(axios.get.mock.calls[routeAxiosStart + 2].arguments[1]?.headers?.Cookie, 'session=route');
 });
 
 test('ticket formats ignore case and CSV keeps the prices in one column', async () => {
